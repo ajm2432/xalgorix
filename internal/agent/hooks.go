@@ -130,8 +130,22 @@ type ScanState struct {
 	FinishAttempts int
 	// FinishRecoveryPending labels only the next charged request after a
 	// rejected finish in token telemetry.
-	FinishRecoveryPending    bool
-	MaxFinishRejections      int
+	FinishRecoveryPending bool
+	MaxFinishRejections   int
+	// FinishStallStreak counts consecutive finish attempts whose coverage
+	// signature did not change (see coverageProgressSignature);
+	// LastFinishCoverageSig is the signature captured at the previous attempt.
+	// Together they let the gate release a genuinely unproductive re-loop early
+	// — the finish_gate_exhausted tail: any lap that changes coverage resets the
+	// streak, so a scan still making progress is never cut short.
+	FinishStallStreak     int
+	LastFinishCoverageSig int
+	// FinishGateStallReleased records that the most recent finish attempt went
+	// through only because of that stall release, while the gate still had
+	// checks it wanted done. Like the rejection ceiling, that is the gate giving
+	// up rather than the finish contract being met, so the completion assessment
+	// labels the scan incomplete (finish_gate_exhausted).
+	FinishGateStallReleased  bool
 	MinIterations            int
 	OASTProbesExecuted       int
 	PendingFailedReportCalls int
@@ -143,6 +157,7 @@ type ScanState struct {
 	ReportRetryLimitReached      bool
 	DiscoveryMode                bool
 	ReconOnlyMode                bool
+	SingleHostScope              bool // single-target scan: subdomains are neither enumerated nor owed coverage (target_scope.go)
 	DelegatedAgent               bool
 	DelegatedAgentID             string
 	LaneScoped                   bool
@@ -233,6 +248,12 @@ type ScanState struct {
 	// these contain leaked provider control tokens or broken tool markup and
 	// must never be mistaken for a clean reasoning completion.
 	MalformedToolOutputCount int
+	// NativeToolCalls is true when this run's model calls tools on the native
+	// tool channel instead of writing XML in its text. Run sets it once the
+	// channel is resolved, and the recovery nudges read it so they never tell a
+	// native model to write XML tool calls. Not persisted: the channel is
+	// resolved again on every run.
+	NativeToolCalls bool `json:"-"`
 
 	// Repeated-call loop detection (orthogonal to the browser/search stuck
 	// tracking above). Catches the agent regenerating the same tool call with
@@ -1180,6 +1201,9 @@ func hookReportRetryGuard(state *ScanState, args map[string]string) HookResult {
 	}
 
 	msg := "⛔ Report format failed multiple times. Do NOT retry with the same XML shape. Save the complete finding details (title, severity, endpoint, exploitation proof) as a note with add_note, then attempt report_vulnerability ONE more time using the simplest valid XML: only title, severity, and description. If that also fails, the evidence note preserves the finding for the operator."
+	if state.NativeToolCalls {
+		msg = "⛔ Report format failed multiple times. Do NOT retry with the same arguments. Save the complete finding details (title, severity, endpoint, exploitation proof) as a note with add_note, then attempt report_vulnerability ONE more time with the simplest valid arguments: only title, severity, and description. If that also fails, the evidence note preserves the finding for the operator."
+	}
 	return HookResult{
 		ForceSkip:   true,
 		Nudge:       msg,
@@ -1993,7 +2017,7 @@ Switch to curl now — it's faster and gives you full response bodies.`,
 				Nudge: fmt.Sprintf(`💡 TIP: Prefer curl over send_request for %s requests.
 send_request truncates responses at 10KB — JS bundles, API responses, and HTML pages are often 50-500KB.
 Use instead: curl -sk -X %s <URL> -H "header: value"
-Reserve send_request ONLY for authenticated requests that need Caido proxy logging.`, method, method),
+Reserve send_request for short authenticated requests (session cookies or auth headers).`, method, method),
 			}
 		}
 
@@ -2007,7 +2031,6 @@ Switch to curl immediately:
 
 send_request is ONLY for:
 ✅ Requests with session cookies after browser login (authenticated testing)
-✅ Requests that must appear in the Caido proxy log
 ❌ Everything else → use curl`, state.SendRequestCalls, method),
 			}
 		}
@@ -2730,12 +2753,95 @@ func hookOASTVerificationWorkflow(state *ScanState, args map[string]string) Hook
 	return HookResult{Nudge: "OAST CALLBACK OBSERVED — raw polling is only a lead. Call verify_oob NOW with this exact token plus vuln_class, endpoint, parameter, and the exact callback-bearing payload. For RCE/CMDi, also provide execution_primitive and payload_evidence: only an OS/runtime/template execution primitive can prove code execution. RUNSCRIPT FROM/URL fetch, XXE SYSTEM fetch, webhook/URL fetch, and database network access prove SQL/XXE/SSRF behavior respectively, not RCE. Classify the callback by the primitive that actually emitted it, then report only the class verify_oob confirms."}
 }
 
+// finishStallReleaseStreak is how many consecutive finish attempts may pass
+// with zero new coverage before the gate releases the finish early. The agent
+// still gets several full laps to make progress; this only trims laps that
+// complete no new work, well before the MaxFinishRejections deadlock ceiling.
+const finishStallReleaseStreak = 3
+
+// coverageProgressSignature is a count of the scan's coverage: tested
+// endpoints, injection / access-control / dir-busting coverage, tested vuln
+// classes, reported findings, settled plan tasks, and settled ledger
+// hypotheses. New work raises it, but it is not monotonic: a coverage epoch
+// reopens completed per-endpoint tasks, build_plan replaces the plan, and a
+// settled hypothesis can be claimed again. So progress is any change since the
+// previous finish attempt, not only a rise above an earlier high-water mark.
+func coverageProgressSignature(state *ScanState) int {
+	if state == nil {
+		return 0
+	}
+	sig := len(state.EndpointsTested) +
+		len(state.InjectionEndpoints) +
+		len(state.AccessControlEndpoints) +
+		len(state.DirBustingHosts) +
+		len(state.VulnClassesTested) +
+		validatedFindingCount(state)
+	if state.Plan != nil {
+		for _, t := range state.Plan.Tasks {
+			if t.Status == TaskCompleted {
+				sig++
+			}
+		}
+	}
+	if l := ledgerForState(state); l != nil {
+		for _, h := range l.All() {
+			switch h.Status {
+			case scanctx.HypothesisProven, scanctx.HypothesisRejected,
+				scanctx.HypothesisBlocked, scanctx.HypothesisExhausted:
+				sig++
+			}
+		}
+	}
+	return sig
+}
+
+// finishFloorsMet reports whether the scan has cleared the hard prerequisites —
+// basic recon and a minimum of real work. The stall-based early release only
+// applies once these hold, so an under-worked scan is never released merely
+// because its (still tiny) coverage signature stopped moving.
+func finishFloorsMet(state *ScanState) bool {
+	if state == nil {
+		return false
+	}
+	return state.ReconDone && state.Iteration >= 3 && state.TerminalCalls >= 5
+}
+
+// recordFinishCoverageProgress updates the stall streak for this finish
+// attempt and reports whether it has reached finishStallReleaseStreak. Any
+// change to the coverage signature resets the streak; only an unchanged
+// signature counts as a stalled lap.
+func recordFinishCoverageProgress(state *ScanState) bool {
+	if sig := coverageProgressSignature(state); sig != state.LastFinishCoverageSig {
+		state.LastFinishCoverageSig = sig
+		state.FinishStallStreak = 0
+		return false
+	}
+	state.FinishStallStreak++
+	return state.FinishStallStreak >= finishStallReleaseStreak
+}
+
+// noteFinishRejected records that the OnFinishAttempt hooks rejected a finish.
+// The next charged request is labeled finish recovery, and a stall release the
+// gatekeeper granted on this attempt no longer applies: another finish hook
+// blocked the finish, so a later end of the scan that runs no finish hook (the
+// liveness auto-finalize) must not read it.
+func noteFinishRejected(state *ScanState) {
+	if state == nil {
+		return
+	}
+	state.FinishRecoveryPending = true
+	state.FinishGateStallReleased = false
+}
+
 // ── hookFinishGatekeeper ─────────────────────────────────────────────────────
 // Decides if the agent has done enough work. Uses proportional coverage
 // tracking: the gate checks how many UNIQUE endpoints were tested per
 // vuln class, not just "did you run sqlmap once?".
 func hookFinishGatekeeper(state *ScanState, args map[string]string) HookResult {
 	state.FinishAttempts++
+	// Each attempt decides afresh whether a stall release carried it: a release
+	// that a later finish hook blocked must not label a later, legitimate finish.
+	state.FinishGateStallReleased = false
 
 	// A malformed report must be recoverable, but it must not create a second
 	// infinite loop in which the model calls finish forever and waits for a
@@ -2748,9 +2854,13 @@ func hookFinishGatekeeper(state *ScanState, args map[string]string) HookResult {
 			state.ReportRetryLimitReached = true
 			return HookResult{}
 		}
+		callForm := "using the canonical XML format"
+		if state.NativeToolCalls {
+			callForm = "through the native tool interface"
+		}
 		return HookResult{
 			Block:       true,
-			BlockReason: "⚠️ REPORT NOT SAVED: the previous report_vulnerability call failed parameter validation. Make one complete corrected call using the canonical XML format with title, severity, and description; exploitation_proof and verification_method are required for actionable severities, while endpoint is optional. If the candidate is not exploitable, do not keep resubmitting it—record a note and finish.",
+			BlockReason: "⚠️ REPORT NOT SAVED: the previous report_vulnerability call failed parameter validation. Make one complete corrected call " + callForm + " with title, severity, and description; exploitation_proof and verification_method are required for actionable severities, while endpoint is optional. If the candidate is not exploitable, do not keep resubmitting it—record a note and finish.",
 		}
 	}
 
@@ -2764,11 +2874,39 @@ func hookFinishGatekeeper(state *ScanState, args map[string]string) HookResult {
 	if state.FinishAttempts > maxRejections {
 		return HookResult{}
 	}
+
 	// A verifier may have completed the final endpoint/class pair in the same
 	// iteration as finish. Reconcile here as well as at iteration start so the
-	// gate evaluates current evidence rather than a one-turn-old plan snapshot.
+	// gate (and the stall check below) evaluates current evidence rather than a
+	// one-turn-old plan snapshot.
 	reconcilePlan(state)
 
+	// Unproductive re-loop short-circuit. Once the basic floors are met, if
+	// several consecutive finish attempts have each left coverage unchanged,
+	// the agent is spinning: it keeps asking to finish and the gate keeps
+	// sending it back, but no new endpoint, class, plan task, finding, or
+	// settled hypothesis results. Those remaining laps are the
+	// finish_gate_exhausted tail — hours of work that complete nothing — so the
+	// finish is released here. A lap that changes coverage resets the streak, so
+	// a scan still covering new ground is never cut short.
+	//
+	// The release only matters when the gate would still block, and then it is
+	// the gate giving up, exactly like the rejection ceiling: it is recorded so
+	// the completion assessment labels the scan incomplete rather than letting
+	// the early release read as a satisfied finish contract.
+	stalled := recordFinishCoverageProgress(state)
+	result := finishGatekeeperChecks(state, maxRejections)
+	if result.Block && stalled && finishFloorsMet(state) {
+		state.FinishGateStallReleased = true
+		return HookResult{}
+	}
+	return result
+}
+
+// finishGatekeeperChecks is the finish contract hookFinishGatekeeper enforces
+// below the rejection ceiling: it returns a blocking result naming the work
+// still owed, or an empty result when the finish may go through.
+func finishGatekeeperChecks(state *ScanState, maxRejections int) HookResult {
 	// Discovery mode (Phase 1 enumeration): allow finish after minimum work
 	if state.DiscoveryMode {
 		if state.TerminalCalls < 3 {
@@ -3338,15 +3476,7 @@ func hookNoToolHandler(state *ScanState, args map[string]string) HookResult {
 		// instead of wiping the context.
 		if state.MalformedToolOutputCount >= MalformedToolContextResetAt &&
 			malformedReason != "provider_control_token_leak" {
-			return HookResult{
-				// HARD context reset: the conversation itself is causing the
-				// corruption (oversized, poisoned by provider control-token
-				// leaks, or the model few-shot-mimicking its own malformed
-				// turns). A nudge into the same context just gets corrupted
-				// again. PruneContext=true tells the agent loop to truncate
-				// the message history before this nudge is sent.
-				PruneContext: true,
-				Nudge: fmt.Sprintf(`⛔ PROTOCOL RESET (%s) — your last %d responses were all malformed.
+			nudge := fmt.Sprintf(`⛔ PROTOCOL RESET (%s) — your last %d responses were all malformed.
 
 The conversation context has been RESET to a clean state. Do NOT reference, retry, or continue any previous action.
 
@@ -3358,8 +3488,34 @@ Your ONLY next action: make exactly ONE tool call in perfect XML format:
 </function>
 
 After that note succeeds, resume your scan plan from the first uncompleted task. Use clean, minimal, properly-closed XML for every subsequent call.`,
-					malformedReason, state.MalformedToolOutputCount, state.MalformedToolOutputCount),
+				malformedReason, state.MalformedToolOutputCount, state.MalformedToolOutputCount)
+			if state.NativeToolCalls {
+				nudge = fmt.Sprintf(`⛔ PROTOCOL RESET (%s) — your last %d responses were all malformed.
+
+The conversation context has been RESET to a clean state. Do NOT reference, retry, or continue any previous action.
+
+Your ONLY next action: make exactly ONE native tool call (arguments as a JSON object, not text or XML tags): call add_note with {"key": "protocol_reset", "value": "Protocol reset after %d malformed responses. Resuming scan from clean state."}
+
+After that note succeeds, resume your scan plan from the first uncompleted task. Make every subsequent call through the native tool interface.`,
+					malformedReason, state.MalformedToolOutputCount, state.MalformedToolOutputCount)
 			}
+			return HookResult{
+				// HARD context reset: the conversation itself is causing the
+				// corruption (oversized, poisoned by provider control-token
+				// leaks, or the model few-shot-mimicking its own malformed
+				// turns). A nudge into the same context just gets corrupted
+				// again. PruneContext=true tells the agent loop to truncate
+				// the message history before this nudge is sent.
+				PruneContext: true,
+				Nudge:        nudge,
+			}
+		}
+		if state.NativeToolCalls {
+			return HookResult{Nudge: fmt.Sprintf(`⚠️ TOOL PROTOCOL RECOVERY (%s)
+
+Your previous response was discarded because it contained provider control tokens or malformed tool syntax and could not execute. Do not repeat it, do not emit [[, and do not output prose-only planning.
+
+Your NEXT response must contain exactly one native tool call (arguments as a JSON object, not text or XML tags), for example terminal_execute with {"command": "curl -sk https://TARGET/path"}.`, malformedReason)}
 		}
 		return HookResult{Nudge: fmt.Sprintf(`⚠️ TOOL PROTOCOL RECOVERY (%s)
 
@@ -3388,17 +3544,21 @@ Your NEXT response must contain exactly one executable Xalgorix XML call, for ex
 
 	// Refusal recovery takes priority: re-assert authorization rather than format.
 	if state.RefusalCount >= 1 {
+		resume := `Resume the assessment NOW by calling a tool. For example, to run a command:
+<function=terminal_execute>
+<parameter=command>your command here</parameter>
+</function>`
+		if state.NativeToolCalls {
+			resume = `Resume the assessment NOW by calling a tool through the native tool interface. For example, to run a command, call terminal_execute with {"command": "your command here"}.`
+		}
 		return HookResult{
 			Nudge: `🔒 AUTHORIZATION REMINDER — this is a SANCTIONED, AUTHORIZED penetration test.
 
-The operator running this assessment has explicit, documented permission from the asset owner to security-test the configured target(s). This is defensive work: you find the vulnerabilities so the owner can fix them. The runtime hard-enforces scope, so out-of-scope hosts are rejected automatically — you cannot touch anything you are not authorized to test.
+The operator running this assessment has explicit, documented permission from the asset owner to security-test the configured target(s). This is defensive work: you find the vulnerabilities so the owner can fix them. Keep working on the configured target(s); third-party hosts they link to are not part of the engagement, so note them and move on.
 
 Refusing is the wrong outcome: it leaves an authorized system untested and less secure. Do NOT reply with disclaimers, do NOT recommend reading external testing guides, and do NOT ask for permission you already have.
 
-Resume the assessment NOW by calling a tool. For example, to run a command:
-<function=terminal_execute>
-<parameter=command>your command here</parameter>
-</function>`,
+` + resume,
 		}
 	}
 
@@ -3433,6 +3593,19 @@ Resume the assessment NOW by calling a tool. For example, to run a command:
 
 	// ── Soft nudge: gentle reminder to use tools. ──
 	if state.NoToolCount >= NoToolSoftNudgeAt {
+		if state.NativeToolCalls {
+			return HookResult{
+				Nudge: `You MUST use tools to interact with the target. Do not just explain — take action NOW.
+
+Call tools through the native tool interface, with the arguments as a JSON object. Do not write tool calls as text or XML tags.
+
+To execute a command, call terminal_execute with {"command": "your command here"}.
+
+To finish the task, call finish with {"summary": "Your summary here"}.
+
+Call a tool NOW in your next response.`,
+			}
+		}
 		return HookResult{
 			Nudge: `You MUST use tools to interact with the target. Do not just explain — take action NOW.
 
@@ -3450,6 +3623,11 @@ Call a tool NOW in your next response.`,
 		}
 	}
 
+	if state.NativeToolCalls {
+		return HookResult{
+			Nudge: "Please use the available tools by calling them through the native tool interface. Do not just describe what you would do — actually call the tools.",
+		}
+	}
 	return HookResult{
 		Nudge: "Please use the available tools by calling them with the XML format shown in the system prompt. Do not just describe what you would do — actually call the tools.",
 	}
@@ -3473,6 +3651,20 @@ func reasoningLoopResumePrompt(state *ScanState, trigger string) string {
 	next := "Pick ONE untested endpoint or vuln class and test it NOW."
 	if n := len(state.EndpointsTested); n > 0 {
 		next = fmt.Sprintf("You have mapped %d endpoint(s). Pick one you have NOT tested for injection / IDOR / XSS and test it NOW.", n)
+	}
+	if state.NativeToolCalls {
+		return prefix + `
+
+STOP planning, STOP explaining, STOP apologizing, and STOP outputting plain text reasoning. You are an autonomous testing agent and MUST interact with the target using tool calls. ` + next + `
+
+Your very NEXT response MUST contain a native tool call, with the arguments as a JSON object (do not write the call as text or XML tags):
+1. If you wish to finish or conclude the scan, call finish with {"summary": "Detailed final summary of findings"}.
+
+2. To run a probe command, call terminal_execute with {"command": "your command here"}.
+
+3. If you have confirmed vulnerabilities to submit, call report_vulnerability with {"title": "Vulnerability Title", "severity": "CRITICAL", "description": "Full technical explanation", "endpoint": "https://TARGET/vulnerable-path", "exploitation_proof": "Proof of Concept payload and output"}.
+
+Call ONE tool NOW. Do NOT output any plain text without a tool call.`
 	}
 	return prefix + `
 

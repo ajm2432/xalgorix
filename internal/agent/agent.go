@@ -3,6 +3,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -204,8 +205,17 @@ type Agent struct {
 	// nativeToolCalling selects the OpenAI-style tool channel instead of the
 	// XML-in-text dialect. Resolved once at the start of Run from the operator
 	// flag plus the resolved endpoint, so it is stable for the whole scan.
-	nativeToolCalling          bool
-	nativeToolDefs             []llm.ToolDefinition
+	nativeToolCalling bool
+	nativeToolDefs    []llm.ToolDefinition
+	phasePlaybooks    map[int]phasePlaybook // checklist phases deferred from the system prompt (XALGORIX_PHASE_PLAYBOOKS)
+	// Always-on core system prompt (XALGORIX_SYSTEM_PROMPT_CORE_ONLY). After a
+	// short establishment window the per-request snapshot sends coreSystemPrompt
+	// in place of the full methodology body in a.messages[0] (which stays full,
+	// so checkpoints and re-injection are unaffected). reinjectFullSystemPrompt
+	// forces the full prompt for one turn after a no-tool/malformed/refusal reply.
+	systemPromptCoreOnly       bool
+	coreSystemPrompt           string
+	reinjectFullSystemPrompt   bool
 	registry                   *tools.Registry
 	scanCtx                    *scanctx.ScanContext // per-session state (vulns, notes, terminal, browser)
 	messages                   []llm.Message
@@ -222,6 +232,7 @@ type Agent struct {
 	activityMu                 sync.Mutex
 	scanStart                  time.Time // when Run() was called
 	discoveryMode              bool      // When true, allow finish at any iteration (for Phase 1 enumeration)
+	singleHostScope            bool      // single-target scan: no subdomain discovery or subdomain obligations
 	allowedPhases              []int     // selected methodology phases, empty means all
 	reconMode                  string    // active or passive reconnaissance
 	scanIntensity              string    // active or passive testing/scanning
@@ -497,6 +508,11 @@ func NewAgent(cfg *config.Config, name string, events chan Event, localGuard sco
 		scanContext:  cfg.ScanContext,
 		children:     make(map[*Agent]struct{}),
 	}
+	// Redirect hops get the same local-machine and port-pin checks as the
+	// URL a tool is called with, and every direct connection gets the
+	// local-machine check on the address it actually dials.
+	reg.SetRequestGuard(a.checkHTTPHop)
+	reg.SetDialGuard(a.checkDialAddr)
 	if cfg.IterationDelaySec > 0 {
 		a.iterationDelayMs.Store(int64(cfg.IterationDelaySec * 1000))
 	}
@@ -591,6 +607,25 @@ func NewAgent(cfg *config.Config, name string, events chan Event, localGuard sco
 	a.registerVerifySSTITool(reg)
 	a.registerVerifyPathTraversalTool(reg)
 
+	// Register the JSON body-contract discovery probe (probe_body_contract):
+	// arjun and the surface machinery only see query/form parameters, so a JSON
+	// API that answers with its own validation error is a dead end. The probe
+	// mutates body fields (remove/add/retype) and diffs the app's status and
+	// error signatures to classify required/recognized/rejected fields, so the
+	// agent can build a valid body and inject into the real parameters.
+	// Agent-bound: needs the scope config, the scan target, and the ledger.
+	a.registerProbeBodyContractTool(reg)
+
+	// Register the deterministic authentication/authorization enforcement-bypass
+	// confirmer (verify_authbypass): the path-shape sibling of authz_matrix.
+	// Given a protected canonical route (or hypothesis), it re-requests the
+	// canonical path unauthenticated as a denied baseline, then tries equivalent
+	// path-shape variants (case fold, percent-encoding, trailing separators)
+	// unauthenticated and without normalization, confirming a bypass only on a
+	// deny→allow status flip whose served body diverges from the denied baseline.
+	// Agent-bound: needs the scope config, the scan target, and the ledger.
+	a.registerVerifyAuthBypassTool(reg)
+
 	// Register the deterministic XML External Entity confirmer (verify_xxe): the
 	// XXE sibling of verify_sqli/verify_ssti. Given a seeded hypothesis or a url,
 	// it sends a randomized benign baseline, a nonexistent-file control, and
@@ -657,6 +692,7 @@ func NewAgent(cfg *config.Config, name string, events chan Event, localGuard sco
 			if a.discoveryMode {
 				subAgent.SetDiscoveryMode(true)
 			}
+			subAgent.SetSingleHostScope(a.singleHostScope)
 			// Role-scoped tool documentation (flag-gated): withhold
 			// role-foreign tool docs from this specialist's prompt. Tools stay
 			// registered/callable and remain listed in a compact index line.
@@ -1261,6 +1297,10 @@ func (a *Agent) PlanWorkedPhases() []int {
 	return phases
 }
 
+// SetSingleHostScope marks a single-target scan: the configured host is the
+// whole scope, so subdomains are not enumerated. Call before Run().
+func (a *Agent) SetSingleHostScope(enabled bool) { a.singleHostScope = enabled }
+
 // SetDiscoveryMode configures the agent to skip minimum iteration checks on finish.
 // Used for Phase 1 subdomain enumeration where we want the agent to exit immediately.
 func (a *Agent) SetDiscoveryMode(enabled bool) {
@@ -1398,17 +1438,25 @@ func (a *Agent) sinceActivity() time.Duration {
 	return time.Since(a.lastActivity)
 }
 
+// watchdogProcessMaxDuration is how long the watchdog waits after the most
+// recently started terminal command before it kills every tracked process of
+// the scan. It is shorter than the terminal tool's own heavy-tool deadline, so
+// with a single agent lane it is the heavy-tool limit a command gets (parallel
+// lanes that keep starting commands can let one run longer). The
+// terminal_execute description states it; terminal_timeout_claims_test.go
+// keeps the two in step.
+const watchdogProcessMaxDuration = 30 * time.Minute
+
 // startWatchdog starts a background monitor that enforces:
-// 1. Per-process timeout: kills individual commands running > 30 minutes
+// 1. Per-process timeout: kills the scan's tracked processes once the most recently started command has run > watchdogProcessMaxDuration
 // 2. Scan-level timeout: force-stops entire scan after scanMaxDuration (0 = infinite)
 // 3. Idle detection: kills agent stuck with no processes and no LLM response (0 = disabled)
 func (a *Agent) startWatchdog() func() {
 	stopChan := make(chan struct{})
 
 	const (
-		processMaxDuration = 30 * time.Minute // kill single process after this
-		scanMaxDuration    = 0                // 0 = infinite (no scan-level timeout — needed for 300+ domain scans)
-		idleKillThreshold  = 0 * time.Minute  // 0 = disabled (stuck-loop detection handles per-target stalls)
+		scanMaxDuration   = 0               // 0 = infinite (no scan-level timeout — needed for 300+ domain scans)
+		idleKillThreshold = 0 * time.Minute // 0 = disabled (stuck-loop detection handles per-target stalls)
 	)
 
 	// Watchdog is a long-running background monitor; wrap with safe.Go
@@ -1460,9 +1508,9 @@ func (a *Agent) startWatchdog() func() {
 				activeCmd, cmdDuration := a.scanCtx.Terminal.GetActiveCommand()
 
 				// ── Check 2: Per-process timeout ──
-				// If a single process has been running too long, kill it
-				if activeProcs > 0 && cmdDuration > processMaxDuration {
-					a.emit(Event{Type: "error", Content: fmt.Sprintf("⚠️ Watchdog: Process running for %s (limit: %s), killing it: %s", cmdDuration.Round(time.Minute), processMaxDuration, activeCmd)})
+				// If the most recently started command has run too long, kill the scan's tracked processes
+				if activeProcs > 0 && cmdDuration > watchdogProcessMaxDuration {
+					a.emit(Event{Type: "error", Content: fmt.Sprintf("⚠️ Watchdog: Process running for %s (limit: %s), killing it: %s", cmdDuration.Round(time.Minute), watchdogProcessMaxDuration, activeCmd)})
 					safe.IncWatchdogKill()
 					log.Printf("[watchdog] WARN kill command=%q duration=%s scan=%s reason=process_max_duration",
 						activeCmd, cmdDuration.Round(time.Second), a.scanCtx.ID)
@@ -1586,6 +1634,14 @@ func (a *Agent) executeToolAsync(toolName string, toolArgs map[string]string) (r
 			}
 		}()
 		res, err := a.registry.Execute(toolName, toolArgs)
+		if a.nativeToolCalling {
+			// The registry words a missing-parameter error with the XML call
+			// syntax; a native model gets the JSON-arguments wording instead.
+			var missing *tools.MissingParamsError
+			if errors.As(err, &missing) {
+				missing.Native = true
+			}
+		}
 		resultCh <- toolExecResult{Result: res, Err: err}
 	}()
 
@@ -1756,9 +1812,16 @@ func (a *Agent) Run(targets []string, instruction string) {
 	stopWatchdog := a.startWatchdog()
 	defer stopWatchdog()
 
+	// Resolve the always-on-core flag before the prompt is built so the phase-
+	// playbook deferral (mutually exclusive with it) is skipped for the root
+	// agent. Discovery and delegated specialists already run compact prompts.
+	a.systemPromptCoreOnly = a.cfg != nil && a.cfg.SystemPromptCoreOnly && !a.discoveryMode && a.delegatedAgentID == ""
 	systemPrompt := a.buildSystemPrompt(targets, instruction, ratePolicy)
 	a.messages = []llm.Message{
 		{Role: "system", Content: systemPrompt},
+	}
+	if a.systemPromptCoreOnly {
+		a.coreSystemPrompt = a.buildCoreSystemPrompt(targets, instruction, ratePolicy)
 	}
 
 	userMsg := a.buildInitialUserMessage(targets, instruction)
@@ -1793,6 +1856,8 @@ func (a *Agent) Run(targets []string, instruction string) {
 		a.state.MinIterations = a.cfg.MinIterations
 	}
 	a.state.ScanContextID = a.scanCtx.ID
+	// Recovery nudges word their call instructions for the active channel.
+	a.state.NativeToolCalls = a.nativeToolCalling
 	a.state.DelegatedAgent = a.delegatedAgentID != ""
 	a.state.DelegatedAgentID = a.delegatedAgentID
 	a.state.LaneScoped = a.laneScoped
@@ -1805,6 +1870,7 @@ func (a *Agent) Run(targets []string, instruction string) {
 		a.state.AuthContextAvailable = true
 	}
 	a.state.DiscoveryMode = a.discoveryMode
+	a.state.SingleHostScope = a.singleHostScope && !a.discoveryMode
 	a.state.AllowedPhases = append([]int(nil), a.allowedPhases...)
 	// Derive the explicit depth mode ONCE from the phase selection. Empty
 	// AllowedPhases = the full methodology is allowed = deep requirements
@@ -1926,6 +1992,12 @@ func (a *Agent) Run(targets []string, instruction string) {
 			a.messages = append(a.messages, llm.Message{Role: "user", Content: iterResult.Nudge})
 			a.msgMu.Unlock()
 		}
+		// Deferred methodology phases go in now, after this iteration's tool
+		// results and nudges, so the playbook for the work in front of the
+		// agent is in the request it is about to make.
+		if added := a.injectPhasePlaybooks(); len(added) > 0 {
+			log.Printf("[PLAYBOOK] agent %s: added phase playbook(s) %v", a.ID, added)
+		}
 		if iterResult.EmitMessage != "" {
 			a.emit(Event{Type: "message", Content: iterResult.EmitMessage, TotalTokens: tokenCount()})
 		}
@@ -1959,6 +2031,15 @@ func (a *Agent) Run(targets []string, instruction string) {
 		msgsSnapshot := make([]llm.Message, len(a.messages))
 		copy(msgsSnapshot, a.messages)
 		a.msgMu.Unlock()
+
+		// Always-on core: after the establishment window, send the compact core
+		// system prompt in place of the full ~30K-token methodology body (which
+		// was delivered during establishment and stays available via read_skill).
+		// Only msgsSnapshot[0] is rewritten; the stored a.messages[0] keeps the
+		// full prompt, so checkpoints and the re-injection below are unaffected.
+		if a.sendCoreSystemPromptThisIter(iter) && len(msgsSnapshot) > 0 && msgsSnapshot[0].Role == "system" {
+			msgsSnapshot[0].Content = a.coreSystemPrompt
+		}
 
 		// Adaptive Temperature Control:
 		// Default to TempScanner (0.0) for 100% deterministic, consistent scan behavior.
@@ -2330,6 +2411,11 @@ func (a *Agent) Run(targets []string, instruction string) {
 
 		// ── Hook: OnNoToolResponse ──
 		if len(toolCalls) == 0 {
+			// No healthy tool call this turn — a refusal/disclaimer or malformed
+			// output. When the always-on core is active, re-inject the full
+			// system prompt for the next turn so the model gets the complete
+			// methodology back exactly where it stumbled. Harmless when off.
+			a.reinjectFullSystemPrompt = true
 			noToolResult := a.hooks.Fire(OnNoToolResponse, a.state, map[string]string{
 				"response":         cleanText,
 				"malformed_reason": malformedToolReason,
@@ -2478,6 +2564,17 @@ func (a *Agent) Run(targets []string, instruction string) {
 				continue
 			}
 
+			// ── Target boundary guard ──
+			// The operator's own boundaries: a port named in the target URL,
+			// and single-host scans (target_scope.go).
+			if blocked, reason := a.shouldBlockForTargetScope(tc.Name, tc.Args); blocked {
+				blockMsg := "⛔ OUTSIDE SCAN BOUNDARY — " + reason + noteBlockedToolCall(a.state, tc.Name, tc.Args)
+				a.emit(Event{Type: "tool_call", ToolName: tc.Name, ToolArgs: tc.Args})
+				a.emit(Event{Type: "tool_result", ToolName: tc.Name, ToolResult: tools.Result{Output: blockMsg}, TotalTokens: tokenCount()})
+				a.appendToolOutcome(tc, blockMsg)
+				continue
+			}
+
 			// This call passed every block guard — a real, allowed action.
 			// Clear the consecutive-blocked-call counter so only a SUSTAINED
 			// block loop (no allowed call in between) escalates.
@@ -2617,7 +2714,7 @@ func (a *Agent) Run(targets []string, instruction string) {
 			if tc.Name == "finish" || (result.Metadata != nil && result.Metadata["finished"] == true) {
 				finishResult := a.hooks.Fire(OnFinishAttempt, a.state, nil)
 				if finishResult.Block {
-					a.state.FinishRecoveryPending = true
+					noteFinishRejected(a.state)
 					rejectMsg := fmt.Sprintf("⚠️ FINISH REJECTED — %s\n\nDO NOT call finish again until you have done more testing.\nContinue with the NEXT PHASE of testing NOW.", finishResult.BlockReason)
 					a.emit(Event{Type: "tool_result", ToolName: "finish", ToolResult: tools.Result{Output: rejectMsg}, TotalTokens: tokenCount()})
 					a.appendToolOutcome(tc, rejectMsg)

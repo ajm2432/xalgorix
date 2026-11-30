@@ -82,6 +82,27 @@ type Config struct {
 	// parameter, and core description. XALGORIX_LEAN_TOOL_SCHEMA, default false.
 	LeanToolSchema bool
 
+	// PhasePlaybooks sends each large methodology phase only while it is in
+	// use. The root agent's system prompt keeps every phase heading and the
+	// small phases; the bodies of large phases that plan tasks can trigger are
+	// added to the conversation, word for word, while the phase has an active
+	// task, the agent is testing one of its classes, or it is among the
+	// lowest phases with ready tasks. Cuts the per-call prompt; meant to be
+	// A/B-tested on findings before it is turned on.
+	// XALGORIX_PHASE_PLAYBOOKS, default false.
+	PhasePlaybooks bool
+
+	// SystemPromptCoreOnly keeps a compact always-on core of the system prompt
+	// (persona, authorization, target scope, read-only safety, proof standards,
+	// the tool/workspace contract, the live rate policy, the tool schema and the
+	// targets) on every request after a short establishment window, instead of
+	// re-sending the full ~30K-token methodology body each turn. The full prompt
+	// is sent during establishment and re-injected for one turn after any
+	// no-tool/malformed/refusal response. Roughly halves the per-call prompt;
+	// A/B-test findings before relying on it.
+	// XALGORIX_SYSTEM_PROMPT_CORE_ONLY, default false.
+	SystemPromptCoreOnly bool
+
 	// AdvancePastStuckTasks changes the stall response: when a scan makes no new
 	// assessment evidence within the idle limit, instead of terminating the
 	// WHOLE scan, the engine marks the current stalled task blocked and steers
@@ -103,7 +124,7 @@ type Config struct {
 	// retrieves the byte-identical original). The recent window stays
 	// verbatim, so every byte the model could previously see remains
 	// reachable — it is fetched on demand instead of being resent on every
-	// iteration. XALGORIX_BOUNDED_CONTEXT, default false (off).
+	// iteration. XALGORIX_BOUNDED_CONTEXT, default true (on).
 	BoundedContext bool
 
 	// EpochCoverage enables epoch-based coverage convergence: per-endpoint
@@ -112,7 +133,7 @@ type Config struct {
 	// set, so class tasks can actually close and the scan reaches a clean
 	// terminal state instead of chasing a receding bar forever. No coverage is
 	// dropped — every discovered endpoint is folded into a later epoch and
-	// tested before finish. XALGORIX_EPOCH_COVERAGE, default false (off).
+	// tested before finish. XALGORIX_EPOCH_COVERAGE, default true (on).
 	EpochCoverage bool
 
 	// ConvergeReconcile closes out class-less exploratory plan tasks once every
@@ -122,7 +143,7 @@ type Config struct {
 	// (taskCoverageComplete) can never close them — left open they hold a scan in
 	// an unbounded churn at 100% systematic coverage. No measured coverage is
 	// dropped: the full matrix is already satisfied before anything closes.
-	// XALGORIX_CONVERGE_RECONCILE, default false (off).
+	// XALGORIX_CONVERGE_RECONCILE, default true (on).
 	ConvergeReconcile bool
 
 	// EndpointHygiene keeps the endpoint accounting (DiscoveredEndpoints,
@@ -144,7 +165,7 @@ type Config struct {
 	// structured methodology is done, per-route coverage clears a threshold, and
 	// no new finding appears for a sustained tail, the remaining per-endpoint
 	// class tasks close as coverage-sufficient with the residual (route,class)
-	// pairs recorded in the report. XALGORIX_CONVERGE_FINISH, default false (off).
+	// pairs recorded in the report. XALGORIX_CONVERGE_FINISH, default true (on).
 	ConvergeFinish bool
 
 	// ConvergeFinishIdle is the no-new-finding tail (iterations) for the
@@ -171,6 +192,16 @@ type Config struct {
 	// verbatim in the conversation before older ones are stubbed.
 	// XALGORIX_TOOL_ARCHIVE_ACTIVE_WINDOW, default 8.
 	ToolArchiveActiveWindow int
+
+	// ToolArchiveSmartStub replaces the plain head snippet of an aged-out
+	// tool-result stub with a security-relevant excerpt (reflected payloads,
+	// error strings, secrets/tokens, status and notable headers, endpoints)
+	// extracted from the output, so the signal the model acts on stays in
+	// context without a read_tool_output round-trip. Keeps the bounded-context
+	// token saving while addressing the coverage loss from head-only stubs.
+	// XALGORIX_TOOL_ARCHIVE_SMART_STUB, default false (A/B on vulnerability
+	// count before enabling).
+	ToolArchiveSmartStub bool
 
 	// ContextCompactTokens is an OPTIONAL absolute override for the compaction
 	// trigger. When > 0, the agent auto-compacts older turns into a structured
@@ -236,6 +267,15 @@ type Config struct {
 	// default -1 (unlimited). Set a positive value only as an explicit
 	// emergency resource cap; coverage is the default priority.
 	MaxWildcardSubdomains int
+
+	// WildcardExclude lists subdomain patterns to skip when expanding a
+	// wildcard target into per-subdomain sub-scans, so an operator can drop
+	// dev/staging/etc. hosts to save credits and time. Comma-separated via
+	// XALGORIX_WILDCARD_EXCLUDE; empty = scan every discovered host. Matching
+	// is defined in internal/web (subdomainMatchesExclusion): a plain word
+	// matches a whole DNS label, a pattern with * or ? is a glob. The supplied
+	// target and authorized root are always scanned.
+	WildcardExclude []string
 
 	// NoToolAbortAt is how many CONSECUTIVE no-tool-call responses force-stop a
 	// scan (the "reasoning loop" abort). XALGORIX_NO_TOOL_ABORT_AT, default 30.
@@ -305,11 +345,13 @@ type Config struct {
 
 	// ScanHeaders are operator-supplied custom HTTP headers ("Name: value")
 	// injected into all TARGET-facing scan traffic to identify an authorized
-	// Xalgorix run: the agent's HTTP client and, via their -H flag, bundled
-	// tools (httpx, nuclei). Built-in equivalent of Nuclei's -H/-header. Bug-
-	// bounty programs often require such a header (e.g. "X-Bug-Bounty: user");
-	// it also lets a target's WAF/SOC allow-list the scan. Never attached to
-	// non-target destinations (LLM APIs, notifications, the dashboard).
+	// Xalgorix run: the agent's HTTP client and, in each tool's own header
+	// syntax, the httpx, nuclei, curl and wget commands it runs. Built-in
+	// equivalent of Nuclei's -H/-header. Bug-bounty programs often require
+	// such a header (e.g. "X-Bug-Bounty: user"); it also lets a target's
+	// WAF/SOC allow-list the scan. The engine never attaches them to its own
+	// destinations (LLM APIs, notifications, the dashboard); a curl or wget
+	// command the agent runs carries them to whatever host it requests.
 	// XALGORIX_SCAN_HEADERS (';'/newline-separated) and/or
 	// XALGORIX_SCAN_HEADERS_FILE (one per line); repeatable -H on the CLI.
 	ScanHeaders []string
@@ -415,6 +457,13 @@ type Config struct {
 	AllowAutoInstall     bool // XALGORIX_ALLOW_AUTO_INSTALL - permit package auto-install (default false unless root)
 	AllowAutoInstallSudo bool // XALGORIX_AUTO_INSTALL_SUDO  - permit sudo-prefixed installs (default false)
 
+	// ProcessIsolation runs each scan's terminal and python commands in a PID
+	// namespace of their own, so ps/kill/pkill inside a scan see and reach only
+	// that scan's processes, never the host's services, the engine or another
+	// scan. Linux only, and it needs root (CAP_SYS_ADMIN); elsewhere commands
+	// run as before. XALGORIX_PROCESS_ISOLATION (default true).
+	ProcessIsolation bool
+
 	// Proxy settings
 	UseProxy      bool   // XALGORIX_USE_PROXY — enable proxy support
 	ProxyRequired bool   // XALGORIX_PROXY_REQUIRED — require one configured proxy for target-facing HTTP/browser traffic
@@ -512,7 +561,7 @@ func load() *Config {
 		KeyPoolStrategy:          envOr("XALGORIX_KEY_POOL_STRATEGY", "roundrobin"),
 		DisableAutoDelegate:      envOrBool("XALGORIX_DISABLE_AUTO_DELEGATE", false),
 		DisabledSpecialists:      envOrStringSlice("XALGORIX_DISABLED_SPECIALISTS"),
-		Checklist:                envOrChecklist(envOr("XALGORIX_CHECKLIST", "full")),
+		Checklist:                NormalizeChecklist(envOr("XALGORIX_CHECKLIST", "full")),
 		LLMProfile:               envOr("XALGORIX_LLM_PROFILE", ""),
 		ReasoningEffort:          envOr("XALGORIX_REASONING_EFFORT", "high"),
 		Language:                 NormalizeLanguage(envOr("XALGORIX_LANGUAGE", DefaultLanguage)),
@@ -524,17 +573,20 @@ func load() *Config {
 		ContextCompactTokens:     envOrInt("XALGORIX_CONTEXT_COMPACT_TOKENS", -1),
 		RoleScopedTools:          envOrBool("XALGORIX_ROLE_SCOPED_TOOLS", false),
 		LeanToolSchema:           envOrBool("XALGORIX_LEAN_TOOL_SCHEMA", false),
+		PhasePlaybooks:           envOrBool("XALGORIX_PHASE_PLAYBOOKS", false),
+		SystemPromptCoreOnly:     envOrBool("XALGORIX_SYSTEM_PROMPT_CORE_ONLY", false),
 		AdvancePastStuckTasks:    envOrBool("XALGORIX_ADVANCE_PAST_STUCK", false),
 		MaxStuckAdvances:         envOrInt("XALGORIX_MAX_STUCK_ADVANCES", 3),
-		BoundedContext:           envOrBool("XALGORIX_BOUNDED_CONTEXT", false),
-		EpochCoverage:            envOrBool("XALGORIX_EPOCH_COVERAGE", false),
-		ConvergeReconcile:        envOrBool("XALGORIX_CONVERGE_RECONCILE", false),
+		BoundedContext:           envOrBool("XALGORIX_BOUNDED_CONTEXT", true),
+		EpochCoverage:            envOrBool("XALGORIX_EPOCH_COVERAGE", true),
+		ConvergeReconcile:        envOrBool("XALGORIX_CONVERGE_RECONCILE", true),
 		EndpointHygiene:          envOrBool("XALGORIX_ENDPOINT_HYGIENE", false),
-		ConvergeFinish:           envOrBool("XALGORIX_CONVERGE_FINISH", false),
+		ConvergeFinish:           envOrBool("XALGORIX_CONVERGE_FINISH", true),
 		ConvergeFinishIdle:       envOrInt("XALGORIX_CONVERGE_FINISH_IDLE", 500),
 		ConvergeFinishLeadWindow: envOrInt("XALGORIX_CONVERGE_FINISH_LEAD_WINDOW", 100),
 		ToolArchiveMinBytes:      envOrInt("XALGORIX_TOOL_ARCHIVE_MIN_BYTES", 1500),
 		ToolArchiveActiveWindow:  envOrInt("XALGORIX_TOOL_ARCHIVE_ACTIVE_WINDOW", 8),
+		ToolArchiveSmartStub:     envOrBool("XALGORIX_TOOL_ARCHIVE_SMART_STUB", false),
 		LLMContextWindow:         envOrInt("XALGORIX_LLM_CONTEXT_WINDOW", 128000),
 		ContextCompactRatio:      envOrFloat("XALGORIX_CONTEXT_COMPACT_RATIO", 0.75),
 		LLMTimeoutSeconds:        envOrInt("XALGORIX_LLM_TIMEOUT_SECONDS", 600),
@@ -557,6 +609,7 @@ func load() *Config {
 		MinIterations:           envOrInt("XALGORIX_MIN_ITERATIONS", 50),
 		IterationDelaySec:       envOrFloat("XALGORIX_ITERATION_DELAY", 0),
 		MaxWildcardSubdomains:   envOrInt("XALGORIX_MAX_WILDCARD_SUBDOMAINS", -1),
+		WildcardExclude:         envOrStringSlice("XALGORIX_WILDCARD_EXCLUDE"),
 		NoToolAbortAt:           envOrInt("XALGORIX_NO_TOOL_ABORT_AT", 30),
 		MaxFinishRejections:     envOrInt("XALGORIX_MAX_FINISH_REJECTIONS", 15),
 		TargetAuth:              envOr("XALGORIX_TARGET_AUTH", ""),
@@ -629,6 +682,8 @@ func load() *Config {
 		AllowAutoInstall:     envOrBool("XALGORIX_ALLOW_AUTO_INSTALL", os.Getuid() == 0),
 		AllowAutoInstallSudo: envOrBool("XALGORIX_AUTO_INSTALL_SUDO", false),
 
+		ProcessIsolation: envOrBool("XALGORIX_PROCESS_ISOLATION", true),
+
 		// Proxy
 		UseProxy:      envOrBool("XALGORIX_USE_PROXY", false),
 		ProxyRequired: envOrBool("XALGORIX_PROXY_REQUIRED", false),
@@ -641,9 +696,10 @@ func load() *Config {
 		SkillsDir:   filepath.Join(xalgorixHome, "skills"),
 		BrowserPath: envOr("XALGORIX_BROWSER_PATH", ""),
 
-		// Filesystem read deny-list. Defaults applied in resolveReadDenyList
-		// (sensitive home and system paths); user list extends them.
-		ReadDenyList: resolveReadDenyList(home, os.Getenv("XALGORIX_READ_DENY_LIST")),
+		// Filesystem deny-list. Defaults applied in resolveReadDenyList
+		// (sensitive home and system paths plus the scanner's own
+		// credential files); user list extends them.
+		ReadDenyList: resolveReadDenyList(home, dataDir, os.Getenv("XALGORIX_READ_DENY_LIST")),
 	}
 
 	// Debug: show loaded config so users can verify correct env was picked up.
@@ -889,7 +945,14 @@ func envOrFloatPtr(key string, fallback float64) *float64 {
 // envOrStringSlice reads a comma-separated env var into a trimmed, non-empty
 // string slice. Empty/unset returns nil.
 func envOrStringSlice(key string) []string {
-	raw := strings.TrimSpace(os.Getenv(key))
+	return ParseCommaList(os.Getenv(key))
+}
+
+// ParseCommaList splits a comma-separated string into a trimmed, lowercased,
+// non-empty slice (nil when the input is empty). Shared by environment parsing
+// and the settings runtime-apply path so both produce identical lists.
+func ParseCommaList(raw string) []string {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
@@ -1029,12 +1092,56 @@ func defaultReadDenyList(home string) []string {
 	}
 }
 
-// resolveReadDenyList composes the default deny-list with any extra
-// entries supplied via XALGORIX_READ_DENY_LIST. Entries in the env var
-// are colon-separated (Linux PATH convention); an empty string yields
-// the defaults. Empty tokens are skipped.
-func resolveReadDenyList(home, raw string) []string {
+// scannerCredentialPaths lists the files where Xalgorix keeps its own
+// credentials: the dotenv files load() reads at startup (dashboard
+// password, API tokens, provider keys), the provider key store and auth
+// profile store at the Data_Dir root, and the CLI credential files the
+// OAuth drivers in internal/auth import. The agent never needs these to
+// test a target, and the key store and profile store sit inside the
+// write Allow_List (Data_Dir), so listing them here keeps the
+// Filesystem_Tools from reading or rewriting them.
+func scannerCredentialPaths(home, dataDir string) []string {
+	if home == "" {
+		home = "/root"
+	}
+	out := []string{
+		"/etc/xalgorix.env",
+		"/root/.xalgorix.env",
+		filepath.Join(home, ".xalgorix.env"),
+		// OAuth driver credential sources (internal/auth/driver_*.go).
+		filepath.Join(home, ".claude", ".credentials.json"),
+		filepath.Join(home, ".config", "anthropic", "credentials.json"),
+		filepath.Join(home, ".codex", "auth.json"),
+	}
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" {
+		out = append(out, filepath.Join("/home", sudoUser, ".xalgorix.env"))
+	}
+	if codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); codexHome != "" {
+		out = append(out, filepath.Join(codexHome, "auth.json"))
+	}
+	if codexFile := strings.TrimSpace(os.Getenv("XALGORIX_CODEX_AUTH_FILE")); codexFile != "" {
+		out = append(out, codexFile)
+	}
+	if dataDir != "" {
+		// Prefix matching also covers the legacy nested
+		// <dataDir>/llm_keys.json/llm_keys.json layout.
+		out = append(out,
+			filepath.Join(dataDir, "llm_keys.json"),
+			filepath.Join(dataDir, "auth-profiles.json"),
+		)
+	}
+	return out
+}
+
+// resolveReadDenyList composes the default deny-list and the scanner's
+// own credential files with any extra entries supplied via
+// XALGORIX_READ_DENY_LIST. Entries in the env var are colon-separated
+// (Linux PATH convention); an empty string yields the defaults. Empty
+// tokens are skipped. The sandbox applies the result to reads and,
+// with precedence over the write Allow_List, to writes.
+func resolveReadDenyList(home, dataDir, raw string) []string {
 	out := defaultReadDenyList(home)
+	out = append(out, scannerCredentialPaths(home, dataDir)...)
 	if raw == "" {
 		return out
 	}
@@ -1072,11 +1179,17 @@ func ParseAPIKeyList(raw string) []string {
 	return out
 }
 
-// envOrChecklist validates the XALGORIX_CHECKLIST value.
-func envOrChecklist(raw string) string {
-	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "professional" {
+// NormalizeChecklist validates an XALGORIX_CHECKLIST value: "professional"
+// selects the shortest workflow, "compact" the trimmed 22-phase checklist, and
+// anything else the full checklist. The dashboard settings page shares it so a
+// value saved there reaches new scans exactly as it would after a restart.
+func NormalizeChecklist(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "professional":
 		return "professional"
+	case "compact":
+		return "compact"
+	default:
+		return "full"
 	}
-	return "full"
 }

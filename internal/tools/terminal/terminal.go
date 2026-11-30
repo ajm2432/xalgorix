@@ -28,10 +28,18 @@ import (
 
 const maxOutputLen = 20000
 
-// Per-command timeout tiers
+// Per-command timeout tiers. During a scan the agent watchdog
+// (watchdogProcessMaxDuration in internal/agent) also kills the scan's tracked
+// processes once the most recently started command has run that long. It is
+// shorter than heavyCmdTimeout, so with a single agent lane it is the
+// heavy-tool limit a command gets; parallel lanes that keep starting commands
+// can let one run up to heavyCmdTimeout. Content discovery is capped
+// separately; see contentDiscoveryCommandTimeout. The terminal_execute
+// description states the limits a scan sees, and tests in this package and in
+// internal/agent pin it to these values.
 const (
 	defaultCmdTimeout = 10 * time.Minute // most commands
-	heavyCmdTimeout   = 60 * time.Minute // nmap, nuclei, ffuf, gobuster, sqlmap, masscan
+	heavyCmdTimeout   = 60 * time.Minute // nmap, nuclei, sqlmap, masscan, …, and loops of discovery runs
 	hardMaxTimeout    = 2 * time.Hour    // absolute ceiling — nothing runs longer
 	dirbusterGrace    = 15 * time.Second // allow scanners to flush results after their own deadline
 )
@@ -260,6 +268,43 @@ func CapDirbusterRuntime(command string) string {
 		}
 		if hasToolCommand(segment, "dirsearch") {
 			segment = capFlagValue(segment, []string{"--max-time"}, cap)
+		}
+		return segment
+	})
+}
+
+// httpRequestConnectTimeoutSeconds bounds only the connection phase (DNS + TCP
+// + TLS handshake) of an ad-hoc curl request. A dead, filtered, or unreachable
+// host otherwise hangs on connect for the OS default (often 1–2 minutes), and a
+// serial loop over many such hosts stalls a scan for hours. It does NOT bound
+// the response/transfer phase, so a slow-but-responding endpoint — including a
+// time-based injection payload that deliberately delays the response —
+// completes normally. Coverage is unchanged; only dead-host hangs are cut.
+const httpRequestConnectTimeoutSeconds = 10
+
+// httpRequestMaxTimeSeconds is a loose backstop against a host that accepts the
+// connection and then never responds (tarpit / slowloris). It sits far above
+// any realistic response time, long time-based injection payloads included, so
+// it never truncates a legitimate request.
+const httpRequestMaxTimeSeconds = 180
+
+// CapHTTPRequestTimeout injects a connection timeout (and a loose overall
+// backstop) into bare curl requests that set neither, so a single request to a
+// dead host fails fast instead of hanging the whole command. A timeout the
+// command already sets — long or short — is preserved untouched. Only curl is
+// rewritten; tool-specific request timeouts (ffuf -maxtime, nmap --host-timeout,
+// …) are handled by their own caps. computeTimeout still provides an
+// independent process-tree deadline for the command as a whole.
+func CapHTTPRequestTimeout(command string) string {
+	return rewriteShellSegments(command, func(segment string) string {
+		if !hasToolCommand(segment, "curl") {
+			return segment
+		}
+		if !hasCommandFlag(segment, "--connect-timeout") {
+			segment = appendCommandArg(segment, "--connect-timeout "+strconv.Itoa(httpRequestConnectTimeoutSeconds))
+		}
+		if !hasCommandFlag(segment, "--max-time") && !hasCommandFlag(segment, "-m") {
+			segment = appendCommandArg(segment, "--max-time "+strconv.Itoa(httpRequestMaxTimeSeconds))
 		}
 		return segment
 	})
@@ -780,6 +825,15 @@ func ApplyProcessLimitsWithLimit(cmd *exec.Cmd, memoryLimited bool, memLimitByte
 	setProcessLimits(cmd, memoryLimited, memLimitBytes)
 }
 
+// IsolateCommand makes cmd run inside the scan's own PID namespace, as terminal
+// commands do; python_action uses it. Call it after cmd.Path, cmd.Args and
+// cmd.Dir are final and before Start. memLimitBytes is the address-space limit
+// the command should apply to itself (0 = none). It returns false and leaves
+// cmd untouched when isolation is off or unavailable.
+func IsolateCommand(contextID string, cmd *exec.Cmd, memLimitBytes int64) bool {
+	return isolateCommand(contextID, cmd, memLimitBytes)
+}
+
 // ApplyProcessLimitsToPID is the PID-based companion to
 // ApplyProcessLimitsWithLimit. It is intended for tools that spawn their
 // child process outside of os/exec (e.g. go-rod's Launcher, which manages
@@ -1010,9 +1064,12 @@ func GetWorkDirForContext(contextID string) string {
 	return s.workDir
 }
 
-// CleanupContext removes the terminal store for a deactivated context.
+// CleanupContext removes the terminal store for a deactivated context and ends
+// the scan's process namespace, which kills anything the scan left running in
+// the background.
 func CleanupContext(contextID string) {
 	KillAllProcessesForContext(contextID)
+	releaseScanNamespace(contextID)
 	termStoresMu.Lock()
 	defer termStoresMu.Unlock()
 	delete(termStores, contextID)
@@ -1108,7 +1165,7 @@ var packageMap = map[string]string{
 	"unfurl":     "unfurl",
 	"gron":       "gron",
 	"httprobe":   "httprobe",
-	// Python tools — routed to pipx/pip via pipxTools.
+	// Python tools — routed to pipx/pip via pipxInstallSpecs.
 	"semgrep":    "semgrep",
 	"bandit":     "bandit",
 	"git-dumper": "git-dumper",
@@ -1117,6 +1174,20 @@ var packageMap = map[string]string{
 	// Distro packages (apt). gh needs GitHub's apt repo (added in the Dockerfile).
 	"dirsearch": "dirsearch",
 	"gh":        "gh",
+}
+
+// pipxInstallSpecs maps a command to what the opt-in auto-installer hands to
+// `pipx install` / `pip3 install`. A bare name is resolved on PyPI, so it must be
+// a name that project actually publishes there; tools that are not published
+// under their command name install from the upstream repository instead.
+var pipxInstallSpecs = map[string]string{
+	"arjun":       "arjun",
+	"paramspider": "git+https://github.com/devanshbatham/paramspider.git",
+	"scrapling":   "scrapling",
+	"uro":         "uro",
+	"semgrep":     "semgrep",
+	"bandit":      "bandit",
+	"git-dumper":  "git-dumper",
 }
 
 // decode decodes a base64 string
@@ -1137,7 +1208,7 @@ func decodeHex(s string) ([]byte, error) {
 func Register(r *tools.Registry) {
 	r.Register(&tools.Tool{
 		Name:        "terminal_execute",
-		Description: "Execute a shell command in the terminal. Returns stdout, stderr, and exit code. Automatically installs missing tools. Commands have a 10-minute timeout by default (30 minutes for heavy tools like nmap/nuclei). Use targeted scans to stay within limits.",
+		Description: "Execute a shell command in the terminal. Returns stdout, stderr, and exit code. Automatically installs missing tools. Commands have a 10-minute timeout by default and up to 30 minutes for heavy tools like nmap/nuclei/sqlmap. A command that runs content discovery (ffuf, gobuster, feroxbuster, dirsearch, dirb) gets at most about 3 minutes per discovery run in it (less with a smaller ffuf -maxtime), for the whole command, so run heavy scans in a separate command. A loop, xargs or parallel over discovery runs shares the heavy-tool limit. Use targeted scans to stay within limits.",
 		Parameters: []tools.Parameter{
 			{Name: "command", Description: "The shell command to execute", Required: true},
 		},
@@ -1204,6 +1275,10 @@ func executeCommandWithContextID(contextID string, args map[string]string) (tool
 	// Block destructive commands
 	if reason := isBlockedCommand(command); reason != "" {
 		return tools.Result{Output: fmt.Sprintf("[BLOCKED] Destructive command rejected: %s. Xalgorix is read-only — it tests for vulnerabilities without causing damage.", reason)}, nil
+	}
+	// Block commands aimed at processes or services outside this scan.
+	if reason := processGuardReason(command, processIsolationAvailable()); reason != "" {
+		return tools.Result{Output: fmt.Sprintf("[BLOCKED] Command rejected: %s. Scan commands may only act on processes this scan started. To stop one of your own background processes, kill it by PID or with pkill -f <its command line>.", reason)}, nil
 	}
 
 	// Pre-check: install missing tools BEFORE running the command.
@@ -1530,6 +1605,11 @@ func runShellInternal(contextID string, command string) (string, int) {
 		dirbusterNotice = fmt.Sprintf("[DISCOVERY GUARD] Bounded content discovery to %ds and disabled ffuf interactive mode.\n", dirbusterRuntimeCapSeconds)
 		cleanCmd = boundedCmd
 	}
+	// Bound the connection phase of bare curl requests so a dead/unreachable
+	// host fails fast instead of hanging the command (and any serial loop it is
+	// in). Coverage-neutral: the request itself is unchanged and slow-but-real
+	// responses are untouched. Applied silently — it is a transparent default.
+	cleanCmd = CapHTTPRequestTimeout(cleanCmd)
 	cleanCmd = InjectScanHeadersIntoCommand(cleanCmd)
 
 	cfg := config.Get()
@@ -1611,6 +1691,10 @@ func runShellInternal(contextID string, command string) (string, int) {
 		}
 		return os.ErrProcessDone
 	}
+
+	// Run inside the scan's own PID namespace, so ps and kill reach only this
+	// scan's processes. A no-op when isolation is unavailable.
+	isolateCommand(contextID, cmd, memLimitBytes)
 
 	// Use pipes for real-time output streaming
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -1861,17 +1945,6 @@ func installPackage(pkg string) string {
 		)
 	}
 
-	// Special handling for pipx-installed tools
-	pipxTools := map[string]string{
-		"arjun":       "arjun",
-		"paramspider": "paramspider",
-		"scrapling":   "scrapling",
-		"uro":         "uro",
-		"semgrep":     "semgrep",
-		"bandit":      "bandit",
-		"git-dumper":  "git-dumper",
-	}
-
 	// Special handling for Cargo (Rust) tools
 	cargoTools := map[string]string{
 		"feroxbuster": "feroxbuster",
@@ -1925,7 +1998,7 @@ func installPackage(pkg string) string {
 	}
 
 	// pipx-installed tools (Python)
-	if pipxPkg, ok := pipxTools[pkg]; ok {
+	if pipxPkg, ok := pipxInstallSpecs[pkg]; ok {
 		installCmd := fmt.Sprintf("pipx install %s 2>&1 || pip3 install %s 2>&1", pipxPkg, pipxPkg)
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
 		defer cancel()
@@ -2107,10 +2180,14 @@ var blockedPatterns = []struct {
 	{"os.remove", "file deletion"},
 	// Noisy / false-positive-heavy tools
 	{"nikto", "nikto is blocked — too many false positives. Use nuclei or manual testing instead"},
-	// The scanner's own credential file is never part of testing a target.
+	// The scanner's own credential files are never part of testing a target.
 	// Best-effort, like the rest of this list (see the boundary note below);
-	// the environment scrub in commandEnv is the matching defense for env vars.
-	{".xalgorix.env", "access to the scanner credential file is not permitted"},
+	// the environment scrub in commandEnv is the matching defense for env vars
+	// and the sandbox deny-list covers the file tools. "xalgorix.env" (no
+	// leading dot) also matches /etc/xalgorix.env.
+	{"xalgorix.env", "access to the scanner credential file is not permitted"},
+	{"llm_keys.json", "access to the scanner credential file is not permitted"},
+	{"auth-profiles.json", "access to the scanner credential file is not permitted"},
 }
 
 // isBlockedCommand checks if a command matches any blocked pattern.

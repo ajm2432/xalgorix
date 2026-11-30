@@ -144,16 +144,18 @@ func allEnvSettingDefinitions() []envSettingDefinition {
 		{Key: "XALGORIX_CONTEXT_COMPACT_RATIO", Label: "Context compaction ratio", Category: "LLM", Description: "Fraction of the context window at which to auto-compact (0.5–0.9). Default 0.75 = compact at ~75% full. Compacting earlier discards useful working context and hurts output quality; going higher risks hitting the provider's hard limit first.", DefaultValue: "0.75", InputType: "number"},
 		{Key: "XALGORIX_CONTEXT_COMPACT_TOKENS", Label: "Context compaction budget (tokens, override)", Category: "LLM", Description: "Optional ABSOLUTE override for the compaction trigger. Leave at -1 (auto) to derive the trigger from the context window × ratio above. Set a positive token count to force a fixed budget instead. 0 disables auto-compaction. Default -1 (auto).", DefaultValue: "-1", InputType: "number"},
 		{Key: "XALGORIX_MEMORY_COMPRESSOR_TIMEOUT", Label: "Memory compressor timeout", Category: "LLM", Description: "Timeout in seconds for context compression.", DefaultValue: "30", InputType: "number"},
-		{Key: "XALGORIX_BOUNDED_CONTEXT", Label: "Bounded working context (token saver)", Category: "LLM", Description: "Archive the complete raw output of every tool result to disk and replace tool-result messages older than the active window below with compact retrieval stubs. The model fetches the byte-identical original via read_tool_output when needed — no information is lost, aged raw output just stops being resent on every iteration. Measured fleet impact: 40-60% input-token reduction. Applies to NEW scans.", DefaultValue: "false", InputType: "boolean"},
-		{Key: "XALGORIX_EPOCH_COVERAGE", Label: "Epoch-based coverage convergence", Category: "Runtime", Description: "Measure per-endpoint coverage completion against a frozen surface snapshot that advances in bounded epochs, instead of the live-growing discovered set. On large or still-growing attack surfaces this lets coverage tasks actually close so the scan reaches a clean terminal state instead of chasing a receding bar until a watchdog. No coverage is dropped: every discovered endpoint is folded into a later epoch and tested before finish. Applies to NEW scans.", DefaultValue: "false", InputType: "boolean"},
+		{Key: "XALGORIX_BOUNDED_CONTEXT", Label: "Bounded working context (token saver)", Category: "LLM", Description: "Archive the complete raw output of every tool result to disk and replace tool-result messages older than the active window below with compact retrieval stubs. The model fetches the byte-identical original via read_tool_output when needed — no information is lost, aged raw output just stops being resent on every iteration. Measured fleet impact: 40-60% input-token reduction. Applies to NEW scans.", DefaultValue: "true", InputType: "boolean"},
+		{Key: "XALGORIX_EPOCH_COVERAGE", Label: "Epoch-based coverage convergence", Category: "Runtime", Description: "Measure per-endpoint coverage completion against a frozen surface snapshot that advances in bounded epochs, instead of the live-growing discovered set. On large or still-growing attack surfaces this lets coverage tasks actually close so the scan reaches a clean terminal state instead of chasing a receding bar until a watchdog. No coverage is dropped: every discovered endpoint is folded into a later epoch and tested before finish. Applies to NEW scans.", DefaultValue: "true", InputType: "boolean"},
 		{Key: "XALGORIX_TOOL_ARCHIVE_ACTIVE_WINDOW", Label: "Bounded context: active window", Category: "LLM", Description: "How many recent tool-result messages stay verbatim in the conversation before older ones become retrieval stubs (used by bounded working context above).", DefaultValue: "8", InputType: "number"},
 		{Key: "XALGORIX_TOOL_ARCHIVE_MIN_BYTES", Label: "Bounded context: archive threshold (bytes)", Category: "LLM", Description: "Minimum raw-output size before a tool result is archived/stubbed. Smaller results stay in-context verbatim.", DefaultValue: "1500", InputType: "number"},
+		{Key: "XALGORIX_TOOL_ARCHIVE_SMART_STUB", Label: "Bounded context: smart stub (keep security signal)", Category: "LLM", Description: "When a tool result ages out of the active window, keep a security-relevant excerpt (reflected payloads, error strings, secrets, status and notable headers, endpoints) instead of only the first bytes, so the signal stays in context without a read_tool_output fetch. Preserves the token saving while reducing missed findings. Off by default; compare vulnerability count before enabling. Applies to NEW scans.", DefaultValue: "false", InputType: "boolean"},
 		{Key: "XALGORIX_ROLE_SCOPED_TOOLS", Label: "Role-scoped specialist tools (token saver)", Category: "LLM", Description: "Withhold documentation of role-foreign tools (e.g. browser tools from the authz specialist) from delegated specialists' prompts. Hidden tools remain callable and are listed in a compact index, so the reachable tool set is unchanged. Applies to NEW scans.", DefaultValue: "false", InputType: "boolean"},
 		{Key: "XALGORIX_LLM_MAX_INFLIGHT", Label: "LLM max in-flight concurrency", Category: "LLM", Description: "Maximum concurrent requests sent to the LLM provider across all scans and subagents. Clamps token velocity to prevent exhausting provider rolling-window rate limits or quotas. Default is 4 × MaxInstances. Takes effect after restart.", Placeholder: "4", InputType: "number", RequiresRestart: true},
 		{Key: "XALGORIX_MAX_ITERATIONS", Label: "Max iterations", Category: "Runtime", Description: "Maximum agent iterations per scan. 0 means unlimited.", DefaultValue: "0", InputType: "number"},
 		{Key: "XALGORIX_MIN_ITERATIONS", Label: "Min iterations (testing floor)", Category: "Runtime", Description: "Minimum testing floor in iterations before the gatekeeper permits finish. Ensures deep probing (OAST, ReDoS, fuzzing) before concluding.", DefaultValue: "50", InputType: "number"},
 		{Key: "XALGORIX_NO_TOOL_ABORT_AT", Label: "No-tool loop limit", Category: "Runtime", Description: "Consecutive assistant responses without a parsed tool call before cleanly stopping. Default 30; 0 disables this safety limit.", DefaultValue: "30", InputType: "number"},
 		{Key: "XALGORIX_MAX_WILDCARD_SUBDOMAINS", Label: "Wildcard subdomain cap", Category: "Runtime", Description: "Optional maximum full LLM sessions expanded from one wildcard target. Default -1 means unlimited; set a positive value only for an explicit emergency resource cap.", DefaultValue: "-1", InputType: "number"},
+		{Key: "XALGORIX_WILDCARD_EXCLUDE", Label: "Wildcard subdomain exclusions", Category: "Runtime", Description: "Comma-separated patterns for subdomains to skip on wildcard scans, to save credits and time on large engagements. A plain word matches a whole DNS label (staging matches staging.example.com and api.staging.example.com, but not staginghost.example.com); a pattern containing * or ? is a glob matched against the full host and each label (dev-*, *-qa, *.internal.example.com). The supplied target and its root domain are always scanned. Applies to new scans. When a wildcard scan resumes after a restart or pause, the current value applies only to hosts it has not started yet; removing a pattern does not add back hosts already left out.", Placeholder: "staging,dev-*,*-qa,*.internal.example.com", InputType: "text"},
 		{Key: "XALGORIX_MAX_FINISH_REJECTIONS", Label: "Max finish rejections", Category: "Runtime", Description: "Number of times the agent's finish call will be rejected by the gatekeeper before allowing a deadlock bypass, enforcing deeper testing coverage.", DefaultValue: "15", InputType: "number"},
 		{Key: "XALGORIX_CONVERGE_FINISH_IDLE", Label: "Principled finish: no-finding tail (iterations)", Category: "Runtime", Description: "When the principled finish (XALGORIX_CONVERGE_FINISH) is on, a saturated scan finalizes after this many consecutive iterations without a new validated finding. Each new finding, and each new hypothesis the agent records (up to 5 times per scan), restarts the count. Higher values test longer before closing. Applies to new scans.", DefaultValue: "500", InputType: "number"},
 		{Key: "XALGORIX_CONVERGE_FINISH_LEAD_WINDOW", Label: "Principled finish: lead verification window (iterations)", Category: "Runtime", Description: "When the no-finding tail elapses while the agent still holds recent high-confidence unverified leads, it gets one final window of this many iterations to verify or reject them before the scan finalizes. -1 disables the window. Applies to new scans.", DefaultValue: "100", InputType: "number"},
@@ -199,6 +201,9 @@ func allEnvSettingDefinitions() []envSettingDefinition {
 		{Key: "XALGORIX_BROWSER_PATH", Label: "Browser path", Category: "Runtime", Description: "Custom Chrome/Chromium executable path.", InputType: "path"},
 		{Key: "XALGORIX_ALLOW_AUTO_INSTALL", Label: "Allow auto-install", Category: "Runtime", Description: "Permit the agent to auto-install missing packages.", DefaultValue: autoInstallDefault, InputType: "boolean"},
 		{Key: "XALGORIX_AUTO_INSTALL_SUDO", Label: "Allow sudo auto-install", Category: "Runtime", Description: "Permit sudo-prefixed auto-installs.", DefaultValue: "false", InputType: "boolean"},
+		{Key: "XALGORIX_PHASE_PLAYBOOKS", Label: "Phase playbooks", Category: "Runtime", Description: "Send each large methodology phase to the model only while it is in use (an active task, a class being tested, or next in the plan) instead of on every call. Cuts tokens per call; A/B-test findings before relying on it.", DefaultValue: "false", InputType: "boolean"},
+		{Key: "XALGORIX_SYSTEM_PROMPT_CORE_ONLY", Label: "Always-on core system prompt", Category: "Runtime", Description: "After a short establishment window, send only a compact core of the system prompt (persona, authorization, target scope, read-only safety, proof standards, tool/workspace contract, rate policy, tool schema and targets) on each call instead of the full ~30K-token methodology body. The full prompt is re-injected for one turn whenever the model returns no tool call (a refusal or malformed output). Roughly halves per-call tokens; A/B-test findings before relying on it.", DefaultValue: "false", InputType: "boolean"},
+		{Key: "XALGORIX_PROCESS_ISOLATION", Label: "Process isolation", Category: "Runtime", Description: "Run each scan's commands in their own PID namespace, so they can only see and signal that scan's processes (Linux, needs root).", DefaultValue: "true", InputType: "boolean"},
 		{Key: "XALGORIX_ALLOW_ABSOLUTE_FILEEDIT", Label: "Allow absolute file edits", Category: "Runtime", Description: "Allow file-edit tooling to write absolute paths.", DefaultValue: "false", InputType: "boolean"},
 
 		{Key: "XALGORIX_USERNAME", Label: "Dashboard username", Category: "Security", Description: "Dashboard login username.", InputType: "text", RequiresRestart: true},
@@ -208,7 +213,7 @@ func allEnvSettingDefinitions() []envSettingDefinition {
 		{Key: "XALGORIX_ALLOW_LOCAL_TARGETS", Label: "Allow local targets", Category: "Security", Description: "Permit scanning locally-hosted apps (localhost / 127.0.0.1 / private IPs) — for self-hosted demo/staging on the same box. The dashboard's own listener is always protected. Leave OFF on shared/hosted deployments.", DefaultValue: "false", InputType: "boolean"},
 		{Key: "XALGORIX_DISABLE_AUTO_DELEGATE", Label: "Disable specialist wave", Category: "LLM", Description: "Skip the automatic specialist delegation wave entirely. The root agent does all testing itself — deeper but slower (pre-v4.6.93 behavior). Enable if specialist-parallel scans are producing shallower results.", DefaultValue: "false", InputType: "boolean"},
 		{Key: "XALGORIX_DISABLED_SPECIALISTS", Label: "Disabled specialist lanes", Category: "LLM", Description: "Comma-separated specialist lane names to skip. Available lanes: recon-discovery, authz-logic, injection-serverside, client-source. Example: recon-discovery disables the early discovery specialist only. Use XALGORIX_DISABLE_AUTO_DELEGATE=true to disable ALL specialists.", Placeholder: "recon-discovery", InputType: "text", RequiresRestart: true},
-		{Key: "XALGORIX_CHECKLIST", Label: "Scan checklist", Category: "LLM", Description: "Methodology depth: full = comprehensive 22-phase playbook (default, deepest scans); professional = compact focused workflow.", DefaultValue: "full", InputType: "select", Options: []string{"full", "professional"}},
+		{Key: "XALGORIX_CHECKLIST", Label: "Scan checklist", Category: "LLM", Description: "Methodology depth: full = comprehensive 22-phase playbook (default, deepest scans); compact = the same 22 phases, classes and verifiers with inline scripts trimmed (~half the prompt tokens, A/B before production use); professional = shortest focused workflow.", DefaultValue: "full", InputType: "select", Options: []string{"full", "compact", "professional"}},
 
 		{Key: "CAIDO_PORT", Label: "Caido port", Category: "Integrations", Description: "Caido proxy port. 0 means auto-detect.", DefaultValue: "0", InputType: "number"},
 		{Key: "CAIDO_API_TOKEN", Label: "Caido API token", Category: "Integrations", Description: "Caido API token for proxy integration.", InputType: "secret", Sensitive: true},
@@ -786,6 +791,8 @@ func (s *Server) applyEnvironmentToRuntimeConfig(values map[string]string) {
 			s.cfg.APIKey = value
 		case "XALGORIX_API_KEYS":
 			s.cfg.APIKeys = config.ParseAPIKeyList(value)
+		case "XALGORIX_WILDCARD_EXCLUDE":
+			s.cfg.WildcardExclude = config.ParseCommaList(value)
 		case "XALGORIX_LLM_PROFILE":
 			s.cfg.LLMProfile = value
 		case "XALGORIX_REASONING_EFFORT":
@@ -811,13 +818,15 @@ func (s *Server) applyEnvironmentToRuntimeConfig(values map[string]string) {
 		case "XALGORIX_CONTEXT_COMPACT_RATIO":
 			s.cfg.ContextCompactRatio = parseFloatSetting(value, 0.75)
 		case "XALGORIX_BOUNDED_CONTEXT":
-			s.cfg.BoundedContext = parseBoolSetting(value, false)
+			s.cfg.BoundedContext = parseBoolSetting(value, true)
 		case "XALGORIX_EPOCH_COVERAGE":
-			s.cfg.EpochCoverage = parseBoolSetting(value, false)
+			s.cfg.EpochCoverage = parseBoolSetting(value, true)
 		case "XALGORIX_TOOL_ARCHIVE_MIN_BYTES":
 			s.cfg.ToolArchiveMinBytes = parseIntSetting(value, 1500)
 		case "XALGORIX_TOOL_ARCHIVE_ACTIVE_WINDOW":
 			s.cfg.ToolArchiveActiveWindow = parseIntSetting(value, 8)
+		case "XALGORIX_TOOL_ARCHIVE_SMART_STUB":
+			s.cfg.ToolArchiveSmartStub = parseBoolSetting(value, false)
 		case "XALGORIX_ROLE_SCOPED_TOOLS":
 			s.cfg.RoleScopedTools = parseBoolSetting(value, false)
 		case "XALGORIX_MEMORY_COMPRESSOR_TIMEOUT":
@@ -911,6 +920,16 @@ func (s *Server) applyEnvironmentToRuntimeConfig(values map[string]string) {
 			s.cfg.AllowAutoInstall = parseBoolSetting(value, os.Getuid() == 0)
 		case "XALGORIX_AUTO_INSTALL_SUDO":
 			s.cfg.AllowAutoInstallSudo = parseBoolSetting(value, false)
+		case "XALGORIX_PHASE_PLAYBOOKS":
+			s.cfg.PhasePlaybooks = parseBoolSetting(value, false)
+		case "XALGORIX_SYSTEM_PROMPT_CORE_ONLY":
+			s.cfg.SystemPromptCoreOnly = parseBoolSetting(value, false)
+		case "XALGORIX_DISABLE_AUTO_DELEGATE":
+			s.cfg.DisableAutoDelegate = parseBoolSetting(value, false)
+		case "XALGORIX_CHECKLIST":
+			s.cfg.Checklist = config.NormalizeChecklist(value)
+		case "XALGORIX_PROCESS_ISOLATION":
+			s.cfg.ProcessIsolation = parseBoolSetting(value, true)
 		case "XALGORIX_USE_PROXY":
 			s.cfg.UseProxy = parseBoolSetting(value, false)
 		case "XALGORIX_PROXY_REQUIRED":
@@ -948,6 +967,8 @@ func (s *Server) envSettingValue(key string) string {
 		return s.cfg.APIKey
 	case "XALGORIX_API_KEYS":
 		return strings.Join(s.cfg.APIKeys, ", ")
+	case "XALGORIX_WILDCARD_EXCLUDE":
+		return strings.Join(s.cfg.WildcardExclude, ", ")
 	case "XALGORIX_LLM_PROFILE":
 		return s.cfg.LLMProfile
 	case "XALGORIX_REASONING_EFFORT":
@@ -978,6 +999,8 @@ func (s *Server) envSettingValue(key string) string {
 		return strconv.Itoa(s.cfg.ToolArchiveMinBytes)
 	case "XALGORIX_TOOL_ARCHIVE_ACTIVE_WINDOW":
 		return strconv.Itoa(s.cfg.ToolArchiveActiveWindow)
+	case "XALGORIX_TOOL_ARCHIVE_SMART_STUB":
+		return strconv.FormatBool(s.cfg.ToolArchiveSmartStub)
 	case "XALGORIX_ROLE_SCOPED_TOOLS":
 		return strconv.FormatBool(s.cfg.RoleScopedTools)
 	case "XALGORIX_MEMORY_COMPRESSOR_TIMEOUT":
@@ -1052,6 +1075,12 @@ func (s *Server) envSettingValue(key string) string {
 		return strconv.FormatBool(s.cfg.AllowAutoInstall)
 	case "XALGORIX_AUTO_INSTALL_SUDO":
 		return strconv.FormatBool(s.cfg.AllowAutoInstallSudo)
+	case "XALGORIX_PHASE_PLAYBOOKS":
+		return strconv.FormatBool(s.cfg.PhasePlaybooks)
+	case "XALGORIX_SYSTEM_PROMPT_CORE_ONLY":
+		return strconv.FormatBool(s.cfg.SystemPromptCoreOnly)
+	case "XALGORIX_PROCESS_ISOLATION":
+		return strconv.FormatBool(s.cfg.ProcessIsolation)
 	case "XALGORIX_USE_PROXY":
 		return strconv.FormatBool(s.cfg.UseProxy)
 	case "XALGORIX_PROXY_REQUIRED":
